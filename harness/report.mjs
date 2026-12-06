@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-import { osName, runnerLine } from './machine.mjs';
+import { cpuName, osName, runnerLine } from './machine.mjs';
 import { compare, median } from './stats.mjs';
 
 const METRICS = [
@@ -96,7 +96,7 @@ export function report(results) {
   const lines = [];
   if (results.length > 1) {
     lines.push('# A/B results', '', '| runner | CPU | vCPU | memory | OS |', '|---|---|---|---|---|');
-    for (const r of results) lines.push(`| ${r.label} | ${r.runner.cpuModel} | ${r.runner.vcpus} | ${r.runner.memoryGiB} GiB | ${osName(r.runner)} |`);
+    for (const r of results) lines.push(`| ${r.label} | ${cpuName(r.runner)} | ${r.runner.vcpus} | ${r.runner.memoryGiB} GiB | ${osName(r.runner)} |`);
     lines.push('');
   }
   for (const r of results) lines.push(reportOne(r));

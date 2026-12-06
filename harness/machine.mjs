@@ -43,12 +43,19 @@ export function runnerInfo() {
   return info;
 }
 
-// One line for tables, e.g. "ubuntu-24.04: AMD EPYC 7763, 4 vCPU, 15.6 GiB, Ubuntu 24.04.3 LTS".
 export function osName(info) {
   const os = typeof info.details?.os === 'string' && !info.details.os.startsWith('{') ? info.details.os : info.osVersion;
   return `${os}${info.image ? ` (image ${info.image})` : ''}`;
 }
 
+// os.cpus() says "unknown" on Linux arm64; lscpu has the name there.
+export function cpuName(info) {
+  if (info.cpuModel && info.cpuModel !== 'unknown') return info.cpuModel;
+  const line = info.details?.lscpu?.find((entry) => entry.startsWith('Model name: '));
+  return line ? line.slice('Model name: '.length) : 'unknown';
+}
+
+// One line for tables, e.g. "AMD EPYC 7763, 4 vCPU, 15.6 GiB, Ubuntu 24.04.3 LTS".
 export function runnerLine(info) {
-  return `${info.cpuModel}, ${info.vcpus} vCPU, ${info.memoryGiB} GiB, ${osName(info)}`;
+  return `${cpuName(info)}, ${info.vcpus} vCPU, ${info.memoryGiB} GiB, ${osName(info)}`;
 }
