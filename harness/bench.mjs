@@ -141,6 +141,13 @@ function runOnce(name, variant, round, kind) {
   return sample;
 }
 
+// The busiest processes right now, to see what else runs on the runner between our runs.
+function topProcesses() {
+  const args = { darwin: ['-Ao', 'pcpu=,comm=', '-r'], linux: ['-eo', 'pcpu=,comm=', '--sort=-pcpu'] }[process.platform];
+  const text = args && run('ps', args, { capture: true, allowFail: true });
+  return text ? text.split('\n').slice(0, 6).map((line) => line.trim().replace(/\s+/, ' ').replace(/ \/.*\//, ' ')) : null;
+}
+
 // 2. Rounds.
 const dead = new Set(); // case and variant pairs whose first run failed
 const key = (name, v) => `${name}\0${v.name}`;
@@ -153,7 +160,7 @@ for (let round = 1; round <= plan.rounds; round++) {
     break;
   }
   const roundStart = Date.now();
-  if (!isWin) result.loads.push({ round, load1: Number(os.loadavg()[0].toFixed(2)) });
+  if (!isWin) result.loads.push({ round, load1: Number(os.loadavg()[0].toFixed(2)), top: topProcesses() });
   for (const name of plan.cases) {
     const c = result.cases[name];
     const alive = variants.filter((v) => !dead.has(key(name, v)));

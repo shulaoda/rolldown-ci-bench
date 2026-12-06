@@ -153,6 +153,10 @@ jobs:
         with:
           pattern: pkg__${{ matrix.os }}__*
           path: pkgs
+      # Spotlight indexes every file the builds write, which adds noise to the macOS timings.
+      - name: Turn off Spotlight indexing
+        if: runner.os == 'macOS'
+        run: sudo mdutil -a -i off || true
       - name: Set up the cases
         run: node harness/setup-cases.mjs
       - name: Bench
