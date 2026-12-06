@@ -1,0 +1,36 @@
+diff --git a/rolldown-dashboard.config.mjs b/rolldown-dashboard.config.mjs
+index 7f7d03894..791ddb413 100644
+--- a/rolldown-dashboard.config.mjs
++++ b/rolldown-dashboard.config.mjs
+@@ -76,6 +76,7 @@ export default defineConfig({
+   logLevel: 'warn',
+   preserveEntrySignatures: false,
+   checks: { moduleLevelDirective: false },
++  experimental: { lazyBarrel: true },
+   resolve: {
+     mainFields: ['browser', 'module', 'jsnext:main', 'jsnext', 'main'],
+     conditionNames: ['module', 'browser', 'production'],
+diff --git a/rolldown.config.mjs b/rolldown.config.mjs
+index 9d3ec0ae5..89dd41452 100644
+--- a/rolldown.config.mjs
++++ b/rolldown.config.mjs
+@@ -9,6 +9,7 @@ export default defineConfig({
+   tsconfig,
+   shimMissingExports: !!config.tolerantTypeReexports,
+   checks: { moduleLevelDirective: false },
++  experimental: { lazyBarrel: true },
+   transform: {
+     define: { 'process.env.NODE_ENV': '"production"' },
+   },
+diff --git a/vite.config.mjs b/vite.config.mjs
+index 0223933c6..60a3b7ed2 100644
+--- a/vite.config.mjs
++++ b/vite.config.mjs
+@@ -25,6 +25,7 @@ export default defineConfig({
+     rolldownOptions: {
+       input: entries,
+       checks: { moduleLevelDirective: false },
++      experimental: { lazyBarrel: true },
+       output: { entryFileNames: '[name].js' },
+     },
+   },

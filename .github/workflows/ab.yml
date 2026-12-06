@@ -1,0 +1,200 @@
+name: A/B bench
+run-name: ${{ inputs.title || 'A/B bench' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: Name of this run in the Actions list
+        required: false
+        default: ''
+      builds:
+        description: 'JSON list of builds: [{"name":"main","sha":"main"},{"name":"pr","pr":123},{"name":"x","sha":"<sha>","patch":"patches/x.patch","repo":"rolldown/rolldown"}]'
+        required: true
+      variants:
+        description: 'JSON list of variants: [{"name":"pr-r4","build":"pr","env":{"ROLLDOWN_MAX_BLOCKING_THREADS":"4"}}]. Empty: one per build. The first one is the baseline.'
+        required: false
+        default: ''
+      cases:
+        description: Comma-separated cases, or "all" (the 15 cases)
+        required: false
+        default: all
+      rounds:
+        description: Measured runs per case and variant
+        required: false
+        default: '10'
+      os:
+        description: JSON list of runner labels
+        required: false
+        default: '["ubuntu-24.04","ubuntu-24.04-arm","macos-15","windows-2025"]'
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      builds: ${{ steps.plan.outputs.builds }}
+      variants: ${{ steps.plan.outputs.variants }}
+      cases: ${{ steps.plan.outputs.cases }}
+      rounds: ${{ steps.plan.outputs.rounds }}
+      os: ${{ steps.plan.outputs.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        run: node harness/plan.mjs
+        env:
+          INPUT_BUILDS: ${{ inputs.builds }}
+          INPUT_VARIANTS: ${{ inputs.variants }}
+          INPUT_CASES: ${{ inputs.cases }}
+          INPUT_ROUNDS: ${{ inputs.rounds }}
+          INPUT_OS: ${{ inputs.os }}
+          GITHUB_TOKEN: ${{ github.token }}
+
+  # One job per build and runner. The result is cached by runner, commit and patch, so a later run
+  # with the same build only downloads it.
+  build:
+    name: build ${{ matrix.build.name }} on ${{ matrix.os }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.os) }}
+        build: ${{ fromJSON(needs.plan.outputs.builds) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      RUNNER_LABEL: ${{ matrix.os }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out
+          key: rcb-build-v1-${{ matrix.os }}-${{ matrix.build.key }}
+      - name: Fetch rolldown
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          REPO: ${{ matrix.build.repo }}
+          SHA: ${{ matrix.build.sha }}
+          PR: ${{ matrix.build.pr }}
+          PATCH: ${{ matrix.build.patch }}
+        run: |
+          git init -q src
+          git -C src remote add origin "https://github.com/$REPO.git"
+          if ! git -C src fetch -q --depth 1 origin "$SHA"; then
+            [ -n "$PR" ] || exit 1
+            git -C src fetch -q origin "pull/$PR/head"
+          fi
+          git -C src checkout -q --detach "$SHA"
+          if [ -n "$PATCH" ]; then git -C src apply --whitespace=nowarn "../$PATCH"; fi
+          git -C src log -1 --format='%H %s'
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: src/.node-version
+      - name: Check build tools
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          missing=""
+          for tool in cmake clang; do command -v "$tool" > /dev/null || missing="$missing $tool"; done
+          if [ -n "$missing" ] && [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -y -q $missing; fi
+          if ! command -v rustup > /dev/null; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: node harness/build.mjs
+        env:
+          BUILD: ${{ toJSON(matrix.build) }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out
+          key: rcb-build-v1-${{ matrix.os }}-${{ matrix.build.key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pkg__${{ matrix.os }}__${{ matrix.build.name }}
+          path: out
+          retention-days: 7
+          if-no-files-found: error
+
+  # One job per runner. It runs only the variants whose build exists for that runner.
+  bench:
+    name: bench on ${{ matrix.os }}
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.os) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      RUNNER_LABEL: ${{ matrix.os }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26.14.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pkg__${{ matrix.os }}__*
+          path: pkgs
+      - name: Set up the cases
+        run: node harness/setup-cases.mjs
+      - name: Bench
+        run: node harness/bench.mjs
+        env:
+          BUILDS: ${{ needs.plan.outputs.builds }}
+          VARIANTS: ${{ needs.plan.outputs.variants }}
+          CASES: ${{ needs.plan.outputs.cases }}
+          ROUNDS: ${{ needs.plan.outputs.rounds }}
+          MAX_MINUTES: '200'
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f results/results.md ]; then cat results/results.md >> "$GITHUB_STEP_SUMMARY"
+          elif [ -f results/results.json ]; then node harness/report.mjs results/results.json >> "$GITHUB_STEP_SUMMARY"; fi
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results__${{ matrix.os }}
+          path: results
+          retention-days: 90
+          if-no-files-found: warn
+
+  report:
+    needs: [plan, bench]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: results__*
+          path: all
+      - shell: bash
+        run: |
+          node harness/report.mjs all/*/results.json > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: report
+          path: report.md
+          retention-days: 90

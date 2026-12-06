@@ -1,0 +1,9 @@
+node_modules/
+src/
+out/
+work/
+pkgs/
+results/
+all/
+plan.json
+report.md

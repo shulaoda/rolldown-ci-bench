@@ -1,0 +1,715 @@
+diff --git a/crates/rolldown/src/module_loader/module_loader.rs b/crates/rolldown/src/module_loader/module_loader.rs
+index 72424fc334..46530155f9 100644
+--- a/crates/rolldown/src/module_loader/module_loader.rs
++++ b/crates/rolldown/src/module_loader/module_loader.rs
+@@ -1,3 +1,4 @@
++use rolldown_utils::rayon::IndexedParallelIterator as _;
+ use std::collections::VecDeque;
+ use std::collections::hash_map::Entry;
+ use std::panic::AssertUnwindSafe;
+@@ -1206,7 +1207,12 @@ impl<'a, Fs: FileSystem + Clone + 'static> ModuleLoader<'a, Fs> {
+     };
+     let module_table = match std::mem::take(&mut self.intermediate_normal_modules.modules) {
+       HybridIndexVec::IndexVec(modules) => HybridIndexVec::IndexVec(IndexVec::from_vec(
+-        modules.raw.into_par_iter().map(finish_module).collect(),
++        modules
++          .raw
++          .into_par_iter()
++          .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
++          .map(finish_module)
++          .collect(),
+       )),
+       HybridIndexVec::Map(modules) => {
+         HybridIndexVec::Map(modules.into_iter().map(|(idx, m)| (idx, finish_module(m))).collect())
+diff --git a/crates/rolldown/src/stages/generate_stage/code_splitting.rs b/crates/rolldown/src/stages/generate_stage/code_splitting.rs
+index f6e5e0beeb..0978ef7771 100644
+--- a/crates/rolldown/src/stages/generate_stage/code_splitting.rs
++++ b/crates/rolldown/src/stages/generate_stage/code_splitting.rs
+@@ -1,3 +1,4 @@
++use rolldown_utils::rayon::IndexedParallelIterator as _;
+ use std::{borrow::Cow, cmp::Ordering, collections::VecDeque, path::Path};
+ 
+ use crate::{
+@@ -848,6 +849,7 @@ impl GenerateStage<'_> {
+     let module_to_entry_level_external_rec_list_maps = chunk_graph
+       .chunk_table
+       .par_iter_enumerated()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
+       .filter_map(|(idx, chunk)| {
+         let ChunkKind::EntryPoint { module, .. } = &chunk.kind else {
+           return None;
+diff --git a/crates/rolldown/src/stages/generate_stage/compute_cross_chunk_links.rs b/crates/rolldown/src/stages/generate_stage/compute_cross_chunk_links.rs
+index 07c3ee74cf..1bc84e69fa 100644
+--- a/crates/rolldown/src/stages/generate_stage/compute_cross_chunk_links.rs
++++ b/crates/rolldown/src/stages/generate_stage/compute_cross_chunk_links.rs
+@@ -20,7 +20,6 @@ use rolldown_common::{
+ };
+ use rolldown_utils::index_vec_ext::IndexVecRefExt as _;
+ use rolldown_utils::indexmap::{FxIndexMap, FxIndexSet};
+-#[cfg(not(target_family = "wasm"))]
+ use rolldown_utils::rayon::IndexedParallelIterator;
+ use rolldown_utils::rayon::{
+   IntoParallelRefMutIterator, ParallelBridge, ParallelIterator, ParallelSlice,
+@@ -261,6 +260,7 @@ impl GenerateStage<'_> {
+ 
+     let index_sorted_cross_chunk_imports = index_cross_chunk_imports
+       .par_iter_enumerated()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
+       .map(|(chunk_idx, cross_chunk_imports)| {
+         // Include imports from `imports_from_other_chunks` which may have been
+         // added during chunk merging optimization (PR #7194).
+@@ -360,7 +360,7 @@ impl GenerateStage<'_> {
+       index_chunk_dynamic_imports_from_external_modules,
+       index_chunk_indirect_imports_from_external_modules.iter_mut(),
+     ))
+-    .par_bridge()
++    // was .par_bridge(): a few us of work in total
+     .for_each(
+       |(
+         chunk,
+@@ -1603,8 +1603,14 @@ impl GenerateStage<'_> {
+ 
+   /// The single point where derived symbol->chunk ownership enters the shared symbol database.
+   fn commit_symbol_chunk_table(&mut self, table: &SymbolChunkTable) {
+-    self.link_output.symbol_db.inner_mut().par_iter_mut().enumerate().for_each(
+-      |(raw_idx, local_db)| {
++    self
++      .link_output
++      .symbol_db
++      .inner_mut()
++      .par_iter_mut()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
++      .enumerate()
++      .for_each(|(raw_idx, local_db)| {
+         let module_idx = ModuleIdx::from_usize(raw_idx);
+         let Some(local_db) = local_db.as_mut() else { return };
+         let Some(chunk_idx) = table.module_to_chunk[module_idx] else { return };
+@@ -1612,8 +1618,7 @@ impl GenerateStage<'_> {
+           local_db.classic_data[oxc::semantic::SymbolId::from_usize(sym_idx)].chunk_idx =
+             Some(chunk_idx);
+         });
+-      },
+-    );
++      });
+     let symbols = &mut self.link_output.symbol_db;
+     for (&symbol_ref, &chunk_idx) in &table.overrides {
+       symbols.get_mut(symbol_ref).chunk_idx = Some(chunk_idx);
+@@ -2029,6 +2034,7 @@ impl GenerateStage<'_> {
+         chunk_graph
+           .module_to_chunk
+           .par_iter_enumerated()
++          .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+           .map(|(module_idx, chunk)| {
+             if chunk.is_some() {
+               self.read_constant_owners(module_idx)
+diff --git a/crates/rolldown/src/stages/generate_stage/compute_wrapped_esm_init_metadata.rs b/crates/rolldown/src/stages/generate_stage/compute_wrapped_esm_init_metadata.rs
+index 61b1ab0b51..55e9a211f6 100644
+--- a/crates/rolldown/src/stages/generate_stage/compute_wrapped_esm_init_metadata.rs
++++ b/crates/rolldown/src/stages/generate_stage/compute_wrapped_esm_init_metadata.rs
+@@ -1,5 +1,6 @@
+ #![forbid(unsafe_code)]
+ 
++use rolldown_utils::rayon::IndexedParallelIterator as _;
+ use std::ops::Deref;
+ 
+ use oxc_index::IndexVec;
+@@ -102,6 +103,7 @@ impl GenerateStage<'_> {
+     let module_to_chunk = &chunk_graph.module_to_chunk;
+     let results = metas
+       .par_iter_enumerated()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
+       .filter_map(|(module_idx, meta)| {
+         if !meta.is_included {
+           return None;
+diff --git a/crates/rolldown/src/stages/generate_stage/finalize_modules.rs b/crates/rolldown/src/stages/generate_stage/finalize_modules.rs
+index 87dc1363d6..076df03f10 100644
+--- a/crates/rolldown/src/stages/generate_stage/finalize_modules.rs
++++ b/crates/rolldown/src/stages/generate_stage/finalize_modules.rs
+@@ -4,6 +4,7 @@ use rolldown_common::{
+ };
+ use rolldown_ecmascript::EcmaAst;
+ use rolldown_error::{BuildResult, Severity};
++use rolldown_utils::rayon::IndexedParallelIterator as _;
+ use rolldown_utils::{index_vec_ext::IndexVecExt as _, rayon::ParallelIterator as _};
+ use rustc_hash::FxHashMap;
+ use tracing::debug_span;
+@@ -68,6 +69,7 @@ impl GenerateStage<'_> {
+     let finalized = debug_span!("finalize_modules").in_scope(|| {
+       ast_table
+         .par_iter_mut_enumerated()
++        .with_min_len(rolldown_utils::rayon::MIN_LEN_HEAVY)
+         .filter(|(idx, _ast)| {
+           self.link_output.module_table[*idx].as_normal().is_some_and(|m| {
+             let is_required_order_runtime =
+@@ -213,6 +215,7 @@ impl GenerateStage<'_> {
+     // never meet recipient side tables. See internal-docs/ast-mutation/implementation.md.
+     let printed_recipients = ast_table
+       .par_iter_mut_enumerated()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
+       .filter_map(|(idx, ast_slot)| {
+         let recs = transfer_recipients.get(&idx)?;
+         let mut ast = ast_slot.take()?;
+diff --git a/crates/rolldown/src/stages/generate_stage/render_chunk_to_assets.rs b/crates/rolldown/src/stages/generate_stage/render_chunk_to_assets.rs
+index adc4253fb2..47a388d614 100644
+--- a/crates/rolldown/src/stages/generate_stage/render_chunk_to_assets.rs
++++ b/crates/rolldown/src/stages/generate_stage/render_chunk_to_assets.rs
+@@ -1,3 +1,4 @@
++use rolldown_utils::rayon::IndexedParallelIterator as _;
+ use std::{ops::Deref, sync::Arc};
+ 
+ use futures::future::try_join_all;
+@@ -312,6 +313,7 @@ impl GenerateStage<'_> {
+ 
+     let prepared: Vec<(usize, usize, RenderEcmaModuleOutput)> = jobs
+       .into_par_iter()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .map(|(ci, slot_idx, mod_idx, codegen_ret)| {
+         let m = self.link_output.module_table[mod_idx].as_normal().expect("checked normal above");
+         let render = if matches!(
+diff --git a/crates/rolldown/src/stages/link_stage/bind_imports_and_exports.rs b/crates/rolldown/src/stages/link_stage/bind_imports_and_exports.rs
+index 8cd0d07074..4a1822ae9a 100644
+--- a/crates/rolldown/src/stages/link_stage/bind_imports_and_exports.rs
++++ b/crates/rolldown/src/stages/link_stage/bind_imports_and_exports.rs
+@@ -18,7 +18,6 @@ use rolldown_error::{
+   AmbiguousExternalNamespaceModule, BuildDiagnostic, Diagnostics, EventKindSwitcher,
+   NamespaceConflictExporter,
+ };
+-#[cfg(not(target_family = "wasm"))]
+ use rolldown_utils::rayon::IndexedParallelIterator;
+ use rolldown_utils::{
+   ecmascript::{
+@@ -360,36 +359,41 @@ impl LinkStage<'_> {
+     }
+ 
+     // Initialize `resolved_exports` to prepare for matching imports with exports
+-    self.metas.par_iter_mut_enumerated().for_each(|(module_id, meta)| {
+-      let Module::Normal(module) = &self.module_table[module_id] else {
+-        return;
+-      };
+-      let mut resolved_exports = module
+-        .named_exports
+-        .iter()
+-        .map(|(name, local)| {
+-          (name.clone(), ResolvedExport::new(local.referenced, local.came_from_commonjs))
+-        })
+-        .collect::<FxHashMap<_, _>>();
++    self
++      .metas
++      .par_iter_mut_enumerated()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
++      .for_each(|(module_id, meta)| {
++        let Module::Normal(module) = &self.module_table[module_id] else {
++          return;
++        };
++        let mut resolved_exports = module
++          .named_exports
++          .iter()
++          .map(|(name, local)| {
++            (name.clone(), ResolvedExport::new(local.referenced, local.came_from_commonjs))
++          })
++          .collect::<FxHashMap<_, _>>();
+ 
+-      let mut module_stack = vec![];
+-      // Strict initialization routing and retained-path tracking share this star-export origin map.
+-      let mut star_export_record_by_name =
+-        self.options.is_strict_execution_order_enabled().then(FxHashMap::default);
+-      if module.has_star_export() || module.ast_usage.contains(EcmaModuleAstUsage::IsCjsReexport) {
+-        Self::add_exports_for_export_star(
+-          &self.module_table.modules,
+-          &mut resolved_exports,
+-          star_export_record_by_name.as_mut(),
+-          module_id,
+-          &mut module_stack,
+-          None,
+-          None,
+-        );
+-      }
+-      meta.resolved_exports = resolved_exports;
+-      meta.star_export_record_by_name = star_export_record_by_name.unwrap_or_default();
+-    });
++        let mut module_stack = vec![];
++        // Strict initialization routing and retained-path tracking share this star-export origin map.
++        let mut star_export_record_by_name =
++          self.options.is_strict_execution_order_enabled().then(FxHashMap::default);
++        if module.has_star_export() || module.ast_usage.contains(EcmaModuleAstUsage::IsCjsReexport)
++        {
++          Self::add_exports_for_export_star(
++            &self.module_table.modules,
++            &mut resolved_exports,
++            star_export_record_by_name.as_mut(),
++            module_id,
++            &mut module_stack,
++            None,
++            None,
++          );
++        }
++        meta.resolved_exports = resolved_exports;
++        meta.star_export_record_by_name = star_export_record_by_name.unwrap_or_default();
++      });
+     let side_effects_modules = self
+       .module_table
+       .modules
+@@ -467,7 +471,7 @@ impl LinkStage<'_> {
+       self.shim_missing_namespace_exports();
+     }
+ 
+-    self.metas.par_iter_mut().for_each(|meta| {
++    self.metas.par_iter_mut().with_min_len(rolldown_utils::rayon::MIN_LEN_HEAVY).for_each(|meta| {
+       let mut sorted_and_non_ambiguous_resolved_exports = vec![];
+       'next_export: for (exported_name, resolved_export) in &meta.resolved_exports {
+         if let Some(potentially_ambiguous_symbol_refs) =
+@@ -656,7 +660,7 @@ impl LinkStage<'_> {
+ 
+     let idx_to_symbol_ref_to_module_idx_map = self
+       .module_table
+-      .par_iter_enumerated()
++      .par_iter_enumerated().with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .filter_map(|(idx, module)| {
+         // a cjs module could only be referenced by normal modules.
+         let module = module.as_normal()?;
+@@ -996,6 +1000,7 @@ impl LinkStage<'_> {
+         .modules
+         .par_iter()
+         .zip(self.stmt_infos.par_iter())
++        .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+         .map(|(module, stmt_infos)| match module {
+           Module::Normal(_) => self.collect_non_splittable_json_defaults(stmt_infos),
+           Module::External(_) => FxHashSet::default(),
+@@ -1013,6 +1018,7 @@ impl LinkStage<'_> {
+       .modules
+       .par_iter()
+       .zip(self.stmt_infos.par_iter())
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .map(|(module, stmt_infos)| match module {
+         Module::Normal(module) => {
+           let mut resolved_map = FxHashMap::default();
+diff --git a/crates/rolldown/src/stages/link_stage/cross_module_optimization.rs b/crates/rolldown/src/stages/link_stage/cross_module_optimization.rs
+index 63011bb854..66aabc5cdc 100644
+--- a/crates/rolldown/src/stages/link_stage/cross_module_optimization.rs
++++ b/crates/rolldown/src/stages/link_stage/cross_module_optimization.rs
+@@ -1,3 +1,4 @@
++use rolldown_utils::rayon::IndexedParallelIterator as _;
+ use std::cell::Cell;
+ 
+ use oxc::{
+@@ -239,6 +240,7 @@ impl LinkStage<'_> {
+     let mutation_result: Vec<MutationResult> = self
+       .ast_table
+       .par_iter_mut_enumerated()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_HEAVY)
+       .filter_map(|(module_idx, ast)| {
+         if modules_to_process.is_some_and(|filter| !filter.contains(&module_idx)) {
+           return None;
+diff --git a/crates/rolldown/src/stages/link_stage/generate_lazy_export.rs b/crates/rolldown/src/stages/link_stage/generate_lazy_export.rs
+index 623c73042d..b851aeda56 100644
+--- a/crates/rolldown/src/stages/link_stage/generate_lazy_export.rs
++++ b/crates/rolldown/src/stages/link_stage/generate_lazy_export.rs
+@@ -16,7 +16,6 @@ use rolldown_common::{
+ use rolldown_ecmascript::EcmaAst;
+ use rolldown_ecmascript_utils::{ExpressionFactoryExt as _, StatementFactoryExt as _};
+ use rolldown_utils::ecmascript::legitimize_json_local_binding_name;
+-#[cfg(not(target_family = "wasm"))]
+ use rolldown_utils::rayon::IndexedParallelIterator;
+ use rolldown_utils::{
+   indexmap::FxIndexMap,
+@@ -45,6 +44,7 @@ impl LinkStage<'_> {
+       .modules
+       .par_iter_mut()
+       .zip(self.stmt_infos.par_iter_mut())
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
+       .filter_map(|(m, stmt_infos)| m.as_normal_mut().map(|m| (m, stmt_infos)))
+       .filter(|(module, _)| module.meta.has_lazy_export())
+       .for_each(|(module, stmt_infos)| {
+diff --git a/crates/rolldown/src/stages/link_stage/mod.rs b/crates/rolldown/src/stages/link_stage/mod.rs
+index fdcd82a0e7..dd4e934b61 100644
+--- a/crates/rolldown/src/stages/link_stage/mod.rs
++++ b/crates/rolldown/src/stages/link_stage/mod.rs
+@@ -11,6 +11,7 @@ use rolldown_common::{
+   dynamic_import_usage::DynamicImportExportsUsage,
+ };
+ use rolldown_error::Diagnostics;
++use rolldown_utils::rayon::IndexedParallelIterator as _;
+ #[cfg(target_family = "wasm")]
+ use rolldown_utils::rayon::IteratorExt as _;
+ use rolldown_utils::{
+@@ -167,6 +168,7 @@ impl<'a> LinkStage<'a> {
+         .module_table
+         .modules
+         .par_iter_mut()
++        .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
+         .filter_map(|m| {
+           let m = m.as_normal_mut()?;
+           Some(std::mem::take(&mut m.constant_export_map).into_iter().map(|(symbol_id, v)| {
+@@ -229,6 +231,7 @@ impl<'a> LinkStage<'a> {
+     let (scan_time_side_effects, metas) = if module_count >= 256 {
+       let (side_effects_vec, metas_vec): (Vec<_>, Vec<_>) = modules_ref
+         .par_iter()
++        .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+         .map(|module| (build_side_effect(module), build_meta(module)))
+         .unzip();
+       (IndexVec::from_vec(side_effects_vec), IndexVec::from_vec(metas_vec))
+diff --git a/crates/rolldown/src/stages/link_stage/patch_module_dependencies.rs b/crates/rolldown/src/stages/link_stage/patch_module_dependencies.rs
+index 2a65b2b7e3..d5a82a85ae 100644
+--- a/crates/rolldown/src/stages/link_stage/patch_module_dependencies.rs
++++ b/crates/rolldown/src/stages/link_stage/patch_module_dependencies.rs
+@@ -2,6 +2,7 @@ use rolldown_common::{
+   ImportKind, ImportRecordMeta, Module, ModuleIdx, ModuleType, OutputFormat, RuntimeHelper,
+   StmtInfos, SymbolRef,
+ };
++use rolldown_utils::rayon::IndexedParallelIterator as _;
+ use rolldown_utils::{
+   index_vec_ext::IndexVecRefExt, indexmap::FxIndexSet, rayon::ParallelIterator,
+ };
+@@ -82,6 +83,7 @@ impl LinkStage<'_> {
+     let processed_module_results = self
+       .metas
+       .par_iter_enumerated()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .map(|(module_idx, meta)| {
+         let mut extended_dependencies = FxIndexSet::default();
+         if !meta.depended_runtime_helper.is_empty() {
+diff --git a/crates/rolldown/src/stages/link_stage/promote_deferred_write_constants.rs b/crates/rolldown/src/stages/link_stage/promote_deferred_write_constants.rs
+index 6ccc4fccec..e9d0425ce9 100644
+--- a/crates/rolldown/src/stages/link_stage/promote_deferred_write_constants.rs
++++ b/crates/rolldown/src/stages/link_stage/promote_deferred_write_constants.rs
+@@ -4,6 +4,7 @@ use rolldown_common::{
+   SymbolRefFlags, side_effects::DeterminedSideEffects,
+ };
+ use rolldown_utils::IndexBitSet;
++use rolldown_utils::rayon::IndexedParallelIterator as _;
+ #[cfg(target_family = "wasm")]
+ use rolldown_utils::rayon::IteratorExt as _;
+ use rolldown_utils::rayon::{IntoParallelRefIterator, ParallelIterator};
+@@ -69,6 +70,7 @@ impl LinkStage<'_> {
+     // Read each importer one time, also when it imports many modules with candidates.
+     let import_uses = importers
+       .par_iter()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
+       .map(|importer_idx| self.import_uses(*importer_idx, &has_candidates))
+       .flatten_iter()
+       .collect::<Vec<_>>();
+@@ -88,6 +90,7 @@ impl LinkStage<'_> {
+ 
+     let promoted = candidate_modules
+       .par_iter()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
+       .filter_map(|module_idx| {
+         let used = match used_symbols.get(module_idx) {
+           Some(None) => return None,
+diff --git a/crates/rolldown/src/stages/link_stage/prune_constant_branches.rs b/crates/rolldown/src/stages/link_stage/prune_constant_branches.rs
+index 6d53887ad5..2802cd9081 100644
+--- a/crates/rolldown/src/stages/link_stage/prune_constant_branches.rs
++++ b/crates/rolldown/src/stages/link_stage/prune_constant_branches.rs
+@@ -7,7 +7,6 @@ use oxc_ecmascript::constant_evaluation::ConstantEvaluation;
+ use rolldown_common::{
+   EcmaViewMeta, GetLocalDb, MemberExprRefResolutionMap, ModuleIdx, SymbolOrMemberExprRef, SymbolRef,
+ };
+-#[cfg(not(target_family = "wasm"))]
+ use rolldown_utils::rayon::IndexedParallelIterator;
+ use rolldown_utils::rayon::{IntoParallelRefMutIterator, ParallelIterator};
+ use rustc_hash::{FxHashMap, FxHashSet};
+@@ -43,6 +42,7 @@ impl LinkStage<'_> {
+       .par_iter_mut()
+       .zip(self.metas.par_iter_mut())
+       .zip(self.ast_table.par_iter_mut())
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .enumerate()
+       .for_each(|(idx, ((stmt_infos, meta), ast))| {
+         let module_idx = ModuleIdx::new(idx);
+diff --git a/crates/rolldown/src/stages/link_stage/reference_needed_symbols.rs b/crates/rolldown/src/stages/link_stage/reference_needed_symbols.rs
+index d35965f237..c8ca347b2b 100644
+--- a/crates/rolldown/src/stages/link_stage/reference_needed_symbols.rs
++++ b/crates/rolldown/src/stages/link_stage/reference_needed_symbols.rs
+@@ -2,7 +2,6 @@ use rolldown_common::{
+   ExportsKind, ImportKind, ImportRecordIdx, ImportRecordMeta, Module, OutputFormat, RuntimeHelper,
+   StmtInfoMeta, SymbolOrMemberExprRef, SymbolRefDb, TaggedSymbolRef, WrapKind,
+ };
+-#[cfg(not(target_family = "wasm"))]
+ use rolldown_utils::rayon::IndexedParallelIterator;
+ use rolldown_utils::{
+   concat_string,
+@@ -48,6 +47,7 @@ impl LinkStage<'_> {
+       .zip(symbols_inner.par_iter_mut())
+       .zip(self.depended_runtime_helper.par_iter_mut())
+       .zip(self.stmt_infos.par_iter_mut())
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .filter_map(|(((module, symbol_db), depended_helper), stmt_infos)| {
+         module.as_normal().map(|importer| (importer, symbol_db, depended_helper, stmt_infos))
+       })
+diff --git a/crates/rolldown/src/stages/link_stage/refine_stmt_side_effects.rs b/crates/rolldown/src/stages/link_stage/refine_stmt_side_effects.rs
+index 7d4457c458..6ceae8fb38 100644
+--- a/crates/rolldown/src/stages/link_stage/refine_stmt_side_effects.rs
++++ b/crates/rolldown/src/stages/link_stage/refine_stmt_side_effects.rs
+@@ -1,3 +1,4 @@
++use rolldown_utils::rayon::IndexedParallelIterator as _;
+ use std::sync::OnceLock;
+ 
+ use oxc::semantic::SymbolId;
+@@ -191,6 +192,7 @@ impl LinkStage<'_> {
+     let refined_flags: Vec<(ModuleIdx, Vec<(StmtInfoIdx, StmtEvalFlags)>)> = self
+       .ast_table
+       .par_iter_mut_enumerated()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .filter_map(|(module_idx, ast)| {
+         let module = self.module_table[module_idx].as_normal()?;
+         let lookup_for_stmt = |stmt_idx| LinkedConstantLookup {
+diff --git a/crates/rolldown/src/stages/link_stage/tree_shaking/include_statements.rs b/crates/rolldown/src/stages/link_stage/tree_shaking/include_statements.rs
+index 7807dc469a..59ae1fdd99 100644
+--- a/crates/rolldown/src/stages/link_stage/tree_shaking/include_statements.rs
++++ b/crates/rolldown/src/stages/link_stage/tree_shaking/include_statements.rs
+@@ -9,7 +9,6 @@ use rolldown_common::{
+   UsedExternalSymbols, UsedSymbolRefsBuilder, WrapKind, is_lazy_proxy,
+   side_effects::DeterminedSideEffects,
+ };
+-#[cfg(not(target_family = "wasm"))]
+ use rolldown_utils::rayon::IndexedParallelIterator;
+ use rolldown_utils::rayon::{
+   IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator,
+@@ -500,6 +499,7 @@ impl LinkStage<'_> {
+       .par_iter_mut()
+       .zip_eq(self.metas.par_iter_mut())
+       .zip_eq(self.depended_runtime_helper.par_iter())
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
+       .filter_map(|((m, meta), depended_helper)| {
+         m.as_normal_mut().map(|m| (m, meta, depended_helper))
+       })
+diff --git a/crates/rolldown/src/stages/link_stage/tree_shaking/passes.rs b/crates/rolldown/src/stages/link_stage/tree_shaking/passes.rs
+index 4767904277..9507ed7c03 100644
+--- a/crates/rolldown/src/stages/link_stage/tree_shaking/passes.rs
++++ b/crates/rolldown/src/stages/link_stage/tree_shaking/passes.rs
+@@ -11,7 +11,6 @@ use rolldown_common::{
+ // so `zip_eq` resolves via `Itertools` there and via `IndexedParallelIterator` natively.
+ #[cfg(target_family = "wasm")]
+ use itertools::Itertools as _;
+-#[cfg(not(target_family = "wasm"))]
+ use rolldown_utils::rayon::IndexedParallelIterator;
+ use rolldown_utils::rayon::{IntoParallelRefIterator, ParallelIterator};
+ use rustc_hash::FxHashSet;
+@@ -49,12 +48,16 @@ pub(super) fn collect_depended_runtime_helpers(
+   metas: &LinkingMetadataVec,
+   is_module_included_vec: &ModuleInclusionVec,
+ ) -> RuntimeHelper {
+-  let iter = modules.par_iter().zip_eq(metas.par_iter()).filter_map(|(module, meta)| {
+-    module
+-      .as_normal()
+-      .filter(|m| is_module_included_vec.has_bit(m.idx))
+-      .map(|_| meta.depended_runtime_helper)
+-  });
++  let iter = modules
++    .par_iter()
++    .zip_eq(metas.par_iter())
++    .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
++    .filter_map(|(module, meta)| {
++      module
++        .as_normal()
++        .filter(|m| is_module_included_vec.has_bit(m.idx))
++        .map(|_| meta.depended_runtime_helper)
++    });
+ 
+   #[cfg(not(target_family = "wasm"))]
+   let depended_runtime_helper = iter.reduce(RuntimeHelper::default, |a, b| a | b);
+diff --git a/crates/rolldown/src/utils/chunk/finalize_chunks.rs b/crates/rolldown/src/utils/chunk/finalize_chunks.rs
+index a1a6428e84..b14c5d4beb 100644
+--- a/crates/rolldown/src/utils/chunk/finalize_chunks.rs
++++ b/crates/rolldown/src/utils/chunk/finalize_chunks.rs
+@@ -9,7 +9,6 @@ use rolldown_common::{
+   NormalizedBundlerOptions, PathsOutputOption, SourceMapType, StaticImport, StrOrBytes,
+ };
+ use rolldown_error::BuildResult;
+-#[cfg(not(target_family = "wasm"))]
+ use rolldown_utils::rayon::IndexedParallelIterator;
+ use rolldown_utils::{
+   base64::to_url_safe_base64,
+@@ -224,43 +223,45 @@ pub async fn finalize_assets(
+   let index_ins_chunk_to_filename: IndexVec<InsChunkIdx, ArcStr> =
+     assets.iter().map(|ins_chunk| ins_chunk.filename.clone()).collect::<Vec<_>>().into();
+ 
+-  assets.par_iter_mut().for_each(|ins_chunk| {
+-    if let (InstantiationKind::Ecma(ecma_meta), Some(originate_from)) =
+-      (&mut ins_chunk.meta, ins_chunk.originate_from)
+-    {
+-      let chunk = &chunk_graph.chunk_table[originate_from];
+-      ecma_meta.imports = ecma_meta
+-        .static_imports
+-        .iter()
+-        .flat_map(|static_import| match *static_import {
+-          StaticImport::Chunk(importee_idx) => Either::Left(
+-            index_chunk_to_instance[importee_idx]
+-              .iter()
+-              .map(|importee_asset_idx| index_ins_chunk_to_filename[*importee_asset_idx].clone()),
+-          ),
+-          StaticImport::External(module_idx) => Either::Right(std::iter::once(
+-            link_output.module_table[module_idx]
++  assets.par_iter_mut().with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL).for_each(
++    |ins_chunk| {
++      if let (InstantiationKind::Ecma(ecma_meta), Some(originate_from)) =
++        (&mut ins_chunk.meta, ins_chunk.originate_from)
++      {
++        let chunk = &chunk_graph.chunk_table[originate_from];
++        ecma_meta.imports = ecma_meta
++          .static_imports
++          .iter()
++          .flat_map(|static_import| match *static_import {
++            StaticImport::Chunk(importee_idx) => Either::Left(
++              index_chunk_to_instance[importee_idx]
++                .iter()
++                .map(|importee_asset_idx| index_ins_chunk_to_filename[*importee_asset_idx].clone()),
++            ),
++            StaticImport::External(module_idx) => Either::Right(std::iter::once(
++              link_output.module_table[module_idx]
++                .as_external()
++                .expect("a static import that is not a chunk should be an external module")
++                .get_file_name(resolved_paths),
++            )),
++          })
++          .collect();
++
++        ecma_meta.dynamic_imports = chunk
++          .cross_chunk_dynamic_imports
++          .iter()
++          .flat_map(|importee_idx| &index_chunk_to_instance[*importee_idx])
++          .map(|importee_asset_idx| index_ins_chunk_to_filename[*importee_asset_idx].clone())
++          .chain(chunk.dynamic_imports_from_external_modules.iter().map(|idx| {
++            link_output.module_table[*idx]
+               .as_external()
+-              .expect("a static import that is not a chunk should be an external module")
+-              .get_file_name(resolved_paths),
+-          )),
+-        })
+-        .collect();
+-
+-      ecma_meta.dynamic_imports = chunk
+-        .cross_chunk_dynamic_imports
+-        .iter()
+-        .flat_map(|importee_idx| &index_chunk_to_instance[*importee_idx])
+-        .map(|importee_asset_idx| index_ins_chunk_to_filename[*importee_asset_idx].clone())
+-        .chain(chunk.dynamic_imports_from_external_modules.iter().map(|idx| {
+-          link_output.module_table[*idx]
+-            .as_external()
+-            .expect("dynamic_imports_from_external_modules should only contain external modules")
+-            .get_file_name(resolved_paths)
+-        }))
+-        .collect();
+-    }
+-  });
++              .expect("dynamic_imports_from_external_modules should only contain external modules")
++              .get_file_name(resolved_paths)
++          }))
++          .collect();
++      }
++    },
++  );
+ 
+   finalize_sourcemaps(&mut assets, &index_sourcemap_hash_placeholders, options, hash_base)?;
+ 
+diff --git a/crates/rolldown/src/utils/process_code_and_sourcemap.rs b/crates/rolldown/src/utils/process_code_and_sourcemap.rs
+index 10e0d86c5e..5291acebfc 100644
+--- a/crates/rolldown/src/utils/process_code_and_sourcemap.rs
++++ b/crates/rolldown/src/utils/process_code_and_sourcemap.rs
+@@ -11,7 +11,6 @@ use rolldown_common::{NormalizedBundlerOptions, OutputAsset, SourceMapIgnoreList
+ use rolldown_error::{BuildResult, ResultExt};
+ use rolldown_sourcemap::SourceMap;
+ use rolldown_std_utils::path_buf_to_slash;
+-#[cfg(not(target_family = "wasm"))]
+ use rolldown_utils::rayon::IndexedParallelIterator;
+ use rolldown_utils::rayon::{IntoParallelRefMutIterator, ParallelIterator, ParallelSlice, join};
+ use sugar_path::SugarPath;
+@@ -200,6 +199,7 @@ fn set_relative_sources(
+     parts
+       .sources
+       .par_iter_mut()
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .enumerate()
+       .filter_map(|(index, slot)| {
+         let cur = slot.as_deref()?;
+diff --git a/crates/rolldown_common/src/types/module_info.rs b/crates/rolldown_common/src/types/module_info.rs
+index 8776a49dd6..8424511d05 100644
+--- a/crates/rolldown_common/src/types/module_info.rs
++++ b/crates/rolldown_common/src/types/module_info.rs
+@@ -122,7 +122,9 @@ impl Drop for ModuleInfoMap {
+     if self.0.len() < MIN_MODULES {
+       return;
+     }
+-    let workers = rolldown_utils::rayon::current_num_threads().min(MAX_WORKERS);
++    // Not `rayon::current_num_threads`: off a pool thread it would create Rayon's global pool.
++    let workers =
++      std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(MAX_WORKERS);
+     if workers == 1 {
+       return;
+     }
+diff --git a/crates/rolldown_utils/src/index_vec_ext.rs b/crates/rolldown_utils/src/index_vec_ext.rs
+index 21941d9e30..9a10468365 100644
+--- a/crates/rolldown_utils/src/index_vec_ext.rs
++++ b/crates/rolldown_utils/src/index_vec_ext.rs
+@@ -32,21 +32,25 @@ mod none_wasm {
+     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator,
+   };
+   pub trait IndexVecExt<'data, I: Idx + Send, T: Send + 'data> {
+-    fn par_iter_mut_enumerated(&'data mut self) -> impl ParallelIterator<Item = (I, &'data mut T)>;
++    fn par_iter_mut_enumerated(
++      &'data mut self,
++    ) -> impl IndexedParallelIterator<Item = (I, &'data mut T)>;
+   }
+ 
+   pub trait IndexVecRefExt<'data, I: Idx + Send, T: Sync + 'data> {
+-    fn par_iter_enumerated(&'data self) -> impl ParallelIterator<Item = (I, &'data T)>;
++    fn par_iter_enumerated(&'data self) -> impl IndexedParallelIterator<Item = (I, &'data T)>;
+   }
+ 
+   impl<'data, I: Idx + Send, T: Send + 'data> IndexVecExt<'data, I, T> for IndexVec<I, T> {
+-    fn par_iter_mut_enumerated(&'data mut self) -> impl ParallelIterator<Item = (I, &'data mut T)> {
++    fn par_iter_mut_enumerated(
++      &'data mut self,
++    ) -> impl IndexedParallelIterator<Item = (I, &'data mut T)> {
+       self.raw.par_iter_mut().enumerate().map(move |(i, t)| (I::from_usize(i), t))
+     }
+   }
+ 
+   impl<'data, I: Idx + Send, T: Sync + 'data> IndexVecRefExt<'data, I, T> for IndexVec<I, T> {
+-    fn par_iter_enumerated(&'data self) -> impl ParallelIterator<Item = (I, &'data T)> {
++    fn par_iter_enumerated(&'data self) -> impl IndexedParallelIterator<Item = (I, &'data T)> {
+       self.raw.into_par_iter().enumerate().map(move |(i, t)| (I::from_usize(i), t))
+     }
+   }
+diff --git a/crates/rolldown_utils/src/rayon.rs b/crates/rolldown_utils/src/rayon.rs
+index fc88af0e80..4f972ced5e 100644
+--- a/crates/rolldown_utils/src/rayon.rs
++++ b/crates/rolldown_utils/src/rayon.rs
+@@ -85,6 +85,15 @@ mod wasm_shims {
+     }
+   }
+ 
++  /// Splitting is a no-op without threads.
++  pub trait IndexedParallelIterator: Sized {
++    fn with_min_len(self, _min: usize) -> Self {
++      self
++    }
++  }
++
++  impl<T: Iterator> IndexedParallelIterator for T {}
++
+   pub trait ParallelSlice<T: Sync> {
+     fn par_chunks(&self, chunk_size: usize) -> std::slice::Chunks<'_, T>;
+   }
+@@ -110,8 +119,9 @@ mod wasm_shims {
+ 
+ #[cfg(target_family = "wasm")]
+ pub use wasm_shims::{
+-  IntoParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, IteratorExt,
+-  ParallelBridge, ParallelIterator, ParallelSlice, current_num_threads, join,
++  IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
++  IntoParallelRefMutIterator, IteratorExt, ParallelBridge, ParallelIterator, ParallelSlice,
++  current_num_threads, join,
+ };
+ 
+ #[cfg(not(target_family = "wasm"))]
+@@ -132,3 +142,9 @@ fn _usages() {
+   demo.par_iter().for_each(|_| {});
+   demo.clone().into_par_iter().for_each(|_| {});
+ }
++
++/// Fewest items per rayon job, by the work one item takes. Rayon splits a loop into about one job
++/// per thread and wakes a sleeping thread for each job, which costs more than a short loop saves.
++pub const MIN_LEN_TRIVIAL: usize = 16 * 1024;
++pub const MIN_LEN_LIGHT: usize = 512;
++pub const MIN_LEN_HEAVY: usize = 32;
