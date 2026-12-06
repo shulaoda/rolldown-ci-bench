@@ -1,0 +1,129 @@
+--- a/crates/rolldown_binding/src/types/js_callback.rs
++++ b/crates/rolldown_binding/src/types/js_callback.rs
+@@ -1,10 +1,11 @@
+-use std::{ptr, sync::Arc};
++use std::{cell::Cell, marker::PhantomData, ptr, rc::Rc, sync::Arc};
+ 
+ use futures::Future;
+ use napi::{
+-  Either, Status, ValueType,
++  Either, Env, Status, ValueType,
+   bindgen_prelude::{
+-    FromNapiValue, JsValuesTupleIntoVec, Promise, TypeName, Unknown, ValidateNapiValue,
++    CallbackContext, FromNapiValue, JsValuesTupleIntoVec, PromiseRaw, TypeName, Unknown,
++    ValidateNapiValue,
+   },
+   check_status, sys,
+   threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
+@@ -116,11 +117,23 @@
+ /// thenable that is not a `Promise` is a plain value. It converts a plain value with
+ /// `T::from_napi_value` and returns its error, the same error as for a `Promise` that resolves to
+ /// that value. See internal-docs/bundler-data-lifecycle/implementation.md ("Synchronous hook returns").
++///
++/// A `Promise` is kept as the JS value. It is valid only inside the threadsafe-function callback
++/// that converted it, where `await_call` attaches its handlers.
+ pub enum MaybePromise<T: 'static + FromNapiValue> {
+-  Promise(Promise<T>),
++  Promise(JsPromise<T>),
+   Value(T),
+ }
+ 
++/// A JS `Promise` returned by a hook, used only on the JS thread inside the callback that got it.
++pub struct JsPromise<T>(sys::napi_value, PhantomData<T>);
++
++// SAFETY: a `JsPromise` is created and consumed in the same threadsafe-function callback on the JS
++// thread (`await_call`); it never reaches another thread. The bounds only keep the
++// `ThreadsafeFunction` type `Send + Sync`, as it was with napi's `Promise<T>`.
++unsafe impl<T> Send for JsPromise<T> {}
++unsafe impl<T> Sync for JsPromise<T> {}
++
+ impl<T: 'static + FromNapiValue> FromNapiValue for MaybePromise<T> {
+   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> napi::Result<Self> {
+     let mut is_promise = false;
+@@ -129,7 +142,7 @@
+       "Failed to check if the return value is a Promise"
+     )?;
+     let result = if is_promise {
+-      unsafe { Promise::from_napi_value(env, napi_val) }.map(Self::Promise)
++      Ok(Self::Promise(JsPromise(napi_val, PhantomData)))
+     } else {
+       unsafe { T::from_napi_value(env, napi_val) }.map(Self::Value)
+     };
+@@ -285,10 +298,74 @@
+   Args: 'static + Send + JsValuesTupleIntoVec,
+   Ret: 'static + Send + FromNapiValue,
+ {
++  /// The task is woken once, with the final value. For a `Promise`, the handlers that settle the
++  /// call are attached on the JS thread, so the task does not first receive the `Promise` and then
++  /// get woken a second time when it settles.
+   async fn await_call(&self, args: Args) -> Result<Ret, napi::Error> {
+-    match self.call_async_catch(args).await? {
+-      MaybePromise::Promise(promise) => promise.await,
+-      MaybePromise::Value(ret) => Ok(ret),
++    let (sender, receiver) = futures::channel::oneshot::channel::<napi::Result<Ret>>();
++    let status = self.call_with_return_value(
++      args,
++      ThreadsafeFunctionCallMode::NonBlocking,
++      move |ret: napi::Result<MaybePromise<Ret>>, env: Env| {
++        settle_once(ret, env, sender);
++        Ok(())
++      },
++    );
++    // The same errors as `call_async_catch`.
++    match status {
++      Status::Ok => {}
++      Status::Closing => return Err(napi::Error::from_status(Status::Closing)),
++      status => return Err(napi::Error::new(status, "Threadsafe function call_async_catch failed")),
+     }
++    receiver.await.map_err(|_| {
++      napi::Error::new(
++        Status::GenericFailure,
++        "Receive value from threadsafe function sender failed",
++      )
++    })?
+   }
+ }
++
++/// Sends the final result of one hook call: a plain value now, a `Promise` once it settles
++/// (with the same `then`/`catch` chain as napi's `Promise<T>`).
++fn settle_once<T: 'static + FromNapiValue>(
++  ret: napi::Result<MaybePromise<T>>,
++  env: Env,
++  sender: futures::channel::oneshot::Sender<napi::Result<T>>,
++) {
++  let promise = match ret {
++    Ok(MaybePromise::Promise(promise)) => promise,
++    Ok(MaybePromise::Value(value)) => {
++      let _ = sender.send(Ok(value));
++      return;
++    }
++    Err(err) => {
++      let _ = sender.send(Err(err));
++      return;
++    }
++  };
++  let slot = Rc::new(Cell::new(Some(sender)));
++  let (on_fulfilled, on_rejected) = (Rc::clone(&slot), Rc::clone(&slot));
++  let attached = unsafe { PromiseRaw::<T>::from_napi_value(env.raw(), promise.0) }.and_then(|raw| {
++    raw
++      .then(move |ctx| {
++        if let Some(sender) = on_fulfilled.take() {
++          let _ = sender.send(Ok(ctx.value));
++        }
++        Ok(())
++      })?
++      .catch(move |ctx: CallbackContext<Unknown>| {
++        if let Some(sender) = on_rejected.take() {
++          // A promise may reject with any value, so take it without coercion.
++          let _ = sender.send(Err(napi::Error::from_unknown_without_coercion(ctx.value)));
++        }
++        Ok(())
++      })
++      .map(|_| ())
++  });
++  if let Err(err) = attached
++    && let Some(sender) = slot.take()
++  {
++    let _ = sender.send(Err(unsafe { take_pending_exception(env.raw()) }.unwrap_or(err)));
++  }
++}
