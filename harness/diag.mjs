@@ -15,7 +15,7 @@ import { pathToFileURL } from 'node:url';
 
 import { bindingFileName, isWin, readJson, run, writeJson } from './common.mjs';
 import { runnerInfo, runnerLine } from './machine.mjs';
-import { compare, median } from './stats.mjs';
+import { compareRatios, median } from './stats.mjs';
 
 // DIAG_JSON (a JSON object from the workflow input) sets DIAG_* variables.
 for (const [k, v] of Object.entries(JSON.parse(process.env.DIAG_JSON || '{}'))) {
@@ -320,6 +320,7 @@ const PHASE = { buildStart: 'start', buildEnd: 'scan', renderStart: 'link', gene
 const ok = (item, v) => result.samples[item][v.name].filter((s) => s.code === 0 && s.diag);
 const lines = [`## Diagnostics on ${label}`, '', `Runner: ${runnerLine(result.runner)}. Rounds: ${plan.rounds}.`, ''];
 lines.push(`Variants (first = baseline): ${variants.map((v) => `${v.name} = ${v.build}${Object.keys(v.env).length ? ` + ${JSON.stringify(v.env)}` : ''}`).join(', ')}`, '');
+lines.push('Changes are paired: median of the per-round ratios to the baseline, * = its 95% bootstrap interval over rounds excludes 0 (no multiple-comparison correction in this diagnostic table).', '');
 lines.push('Per thread kind: run = on CPU, wait = runnable but waiting for a CPU, sleep = wall - run - wait (JS thread only), vcs / nvcs = voluntary / involuntary context switches. pool = the PR runtime workers, or main\'s first N tokio workers.', '');
 
 function row(name, values, digits = 1, withChange = true) {
@@ -328,8 +329,10 @@ function row(name, values, digits = 1, withChange = true) {
     if (!xs.length) return 'n/a';
     const m = median(xs);
     if (i === 0 || !withChange || !base.length) return m.toFixed(digits);
-    const c = compare(base, xs);
-    return `${m.toFixed(digits)} (${c ? `${pct(c.change)}${c.significant ? '*' : ''}` : pct(m / median(base) - 1)})`;
+    // Paired: the samples of every variant are in round order, one per round.
+    const ratios = xs.map((x, k) => x / base[k]).filter((r) => Number.isFinite(r) && r > 0);
+    const c = compareRatios(ratios);
+    return `${m.toFixed(digits)} (${c ? `${pct(c.change)}${c.lo > 0 || c.hi < 0 ? '*' : ''}` : pct(m / median(base) - 1)})`;
   });
   return `| ${name} | ${cells.join(' | ')} |`;
 }
