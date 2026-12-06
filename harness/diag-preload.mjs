@@ -30,6 +30,8 @@ if (out) {
       groups: last ? groupDelta(marks[0].threads, last, kinds) : null,
     };
     const threads = last ? last.map((t) => ({ ...t, kind: kinds.get(t.tid) })) : null;
-    fs.writeFileSync(out, JSON.stringify({ phases, total, threads }));
+    // Absolute CLOCK_MONOTONIC seconds of each mark, to cut perf samples (perf record -k CLOCK_MONOTONIC).
+    const at = marks.map((m) => ({ name: m.name, s: Number(m.t) / 1e9 }));
+    fs.writeFileSync(out, JSON.stringify({ phases, total, threads, marks: at }));
   });
 }

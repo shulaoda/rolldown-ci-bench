@@ -305,9 +305,11 @@ function perfPass() {
       for (let i = 0; i < 3; i++) {
         const data = path.join(work, 'perf.data');
         fs.rmSync(data, { force: true });
-        const r = spawnSync('perf', ['record', '-q', '-F', cg ? '999' : '1999', '-e', 'cpu-clock', ...(cg ? ['-g'] : []), '-o', data, '--', process.execPath, ...ITEMS[item].args(installed[v.build])], {
+        const marksFile = path.join(work, 'perf-marks.json');
+        fs.rmSync(marksFile, { force: true });
+        const r = spawnSync('perf', ['record', '-q', '-F', cg ? '999' : '1999', '-e', 'cpu-clock', '-k', 'CLOCK_MONOTONIC', ...(cg ? ['-g'] : []), '-o', data, '--', process.execPath, ...ITEMS[item].args(installed[v.build])], {
           cwd: benchDir,
-          env: { ...process.env, ...ITEMS[item].env, PKG: installed[v.build], ...v.env },
+          env: { ...process.env, ...ITEMS[item].env, PKG: installed[v.build], DIAG_OUT: marksFile, ...v.env },
           stdio: 'ignore',
         });
         if (r.status !== 0) continue;
@@ -315,12 +317,18 @@ function perfPass() {
         acc.runs++;
         if (cg) {
           // Call graphs: samples per thread kind and scheduler category (diag-perfcat.mjs).
-          const script = spawnSync('perf', ['script', '-i', data, '-F', 'comm,ip,sym', '--no-inline'], { encoding: 'utf8', maxBuffer: 1 << 30 });
-          const cats = perfCategories(script.stdout ?? '', threadKindOfComm);
-          for (const [kind, byCat] of Object.entries(cats)) {
-            for (const [cat, n] of Object.entries(byCat)) {
-              const key = `${kind}\t${cat}`;
-              acc.cat[key] = (acc.cat[key] ?? 0) + n;
+          const script = spawnSync('perf', ['script', '-i', data, '-F', 'comm,time,ip,sym', '--no-inline'], { encoding: 'utf8', maxBuffer: 1 << 30 });
+          // The scan phase (buildStart -> buildEnd marks) of the CLI items, if the marks are there.
+          const marks = fs.existsSync(marksFile) ? (readJson(marksFile).marks ?? []) : [];
+          const at = (name) => marks.find((m) => m.name === name)?.s;
+          const scan = at('buildStart') !== undefined && at('buildEnd') !== undefined ? [at('buildStart'), at('buildEnd')] : null;
+          for (const [prefix, window] of [['', null], ...(scan ? [['scan: ', scan]] : [])]) {
+            const cats = perfCategories(script.stdout ?? '', threadKindOfComm, window);
+            for (const [kind, byCat] of Object.entries(cats)) {
+              for (const [cat, n] of Object.entries(byCat)) {
+                const key = `${prefix}${kind}\t${cat}`;
+                acc.cat[key] = (acc.cat[key] ?? 0) + n;
+              }
             }
           }
           if (i === 0) fs.writeFileSync(path.join(outDir, `perf-script.${item}.${v.name}.txt`), (script.stdout ?? '').slice(0, 64 << 20));

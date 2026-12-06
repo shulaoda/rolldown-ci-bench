@@ -41,18 +41,24 @@ export function categorize(frames) {
   return 'other';
 }
 
-// Parse `perf script -F comm,ip,sym` output into { [threadKind]: { [category]: samples } }.
-export function perfCategories(text, kindOf) {
+// Parse `perf script -F comm,time,ip,sym` (or comm,ip,sym) output into
+// { [threadKind]: { [category]: samples } }. With `window` = [from, to] (seconds, the clock perf
+// recorded with), samples outside it are left out.
+export function perfCategories(text, kindOf, window = null) {
   const out = {};
   let comm = null;
+  let time = null;
   let frames = [];
   const flush = () => {
     if (comm === null) return;
-    const kind = kindOf(comm);
-    const cat = categorize(frames);
-    const k = (out[kind] ??= {});
-    k[cat] = (k[cat] ?? 0) + 1;
+    if (!window || (time !== null && time >= window[0] && time <= window[1])) {
+      const kind = kindOf(comm);
+      const cat = categorize(frames);
+      const k = (out[kind] ??= {});
+      k[cat] = (k[cat] ?? 0) + 1;
+    }
     comm = null;
+    time = null;
     frames = [];
   };
   for (const line of text.split('\n')) {
@@ -62,7 +68,9 @@ export function perfCategories(text, kindOf) {
     }
     if (!/^\s/.test(line)) {
       flush();
-      comm = line.trim().split(/\s+/)[0];
+      const head = line.trim().match(/^(\S+)(?:\s+(\d+\.\d+):)?/);
+      comm = head?.[1] ?? '';
+      time = head?.[2] ? Number(head[2]) : null;
       continue;
     }
     // "\t    ffff8000 symbol+0x12 (dso)" or "\t ffff8000 symbol+0x12"
