@@ -1,5 +1,5 @@
---- a/crates/rolldown_utils/src/futures.rs	2026-12-06 22:13:53
-+++ b/crates/rolldown_utils/src/futures.rs	2026-12-06 22:13:53
+--- a/crates/rolldown_utils/src/futures.rs
++++ b/crates/rolldown_utils/src/futures.rs
 @@ -133,6 +133,7 @@
        .map(|worker| &worker.sender)
    }

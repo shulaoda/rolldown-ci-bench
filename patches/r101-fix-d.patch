@@ -1,0 +1,51 @@
+diff --git a/src/async_runtime.rs b/src/async_runtime.rs
+index e5fcc2d..603b066 100644
+--- a/src/async_runtime.rs
++++ b/src/async_runtime.rs
+@@ -327,6 +327,12 @@ const DRAIN_LINGER_FRAME_FACTOR: u32 = 16;
+ /// exhaustion before it leaves through `finish_draining` as before.
+ #[cfg(napi_runtime_os_threads)]
+ const IN_PLACE_YIELD_WINDOW: Duration = Duration::from_micros(500);
++/// The same window while this frame has found no rayon work at all: no rayon
++/// job is pending, so leaving only re-arms a drainer (often on another thread,
++/// after a rayon wake). It is still bounded, because a rayon wait below this
++/// frame (a join whose other half was stolen) resumes only when it returns.
++#[cfg(napi_runtime_os_threads)]
++const IDLE_POOL_YIELD_WINDOW: Duration = Duration::from_millis(8);
+ 
+ /// An idle drainer spins for this fraction of the linger budget before it
+ /// parks (50 us of the default 500 us), at most [`MAX_DRAIN_SPIN`]; see
+@@ -6208,6 +6214,8 @@ impl MultiThreadExecutor {
+     // End of this frame's in-place yield window, armed at its first budget
+     // exhaustion.
+     let mut yield_window: Option<Instant> = None;
++    // Whether an in-place yield of this frame ran a rayon job.
++    let mut saw_rayon_work = false;
+ 
+     'frame: loop {
+       let mut runnable_streak = 0usize;
+@@ -6337,7 +6345,12 @@ impl MultiThreadExecutor {
+         break 'frame;
+       }
+       let now = Instant::now();
+-      if now >= *yield_window.get_or_insert(now + IN_PLACE_YIELD_WINDOW) {
++      let window = if saw_rayon_work {
++        IN_PLACE_YIELD_WINDOW
++      } else {
++        IDLE_POOL_YIELD_WINDOW
++      };
++      if now >= *yield_window.get_or_insert(now) + window {
+         break 'frame;
+       }
+       self.flush_lifo_slot();
+@@ -6349,6 +6362,10 @@ impl MultiThreadExecutor {
+         self.pool.yield_now()
+       };
+       match yielded {
++        Some(rayon::Yield::Executed) => {
++          saw_rayon_work = true;
++          continue 'frame;
++        }
+         Some(_) => continue 'frame,
+         None => break 'frame,
+       }

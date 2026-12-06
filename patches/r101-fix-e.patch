@@ -1,0 +1,48 @@
+diff --git a/src/async_runtime.rs b/src/async_runtime.rs
+index e5fcc2d..23cb820 100644
+--- a/src/async_runtime.rs
++++ b/src/async_runtime.rs
+@@ -6627,6 +6627,9 @@ impl MultiThreadExecutor {
+   }
+ 
+   fn claim_fifo_runnable(&self) -> RunnableClaim {
++    if !self.deadlock_state.enabled {
++      return self.claim_unlocked(|| self.steal_one());
++    }
+     let stop_publication = self.stop.runnable_claim_guard();
+     let runnable = self.steal_one();
+     let stopping = stop_publication.is_stopping();
+@@ -6635,6 +6638,9 @@ impl MultiThreadExecutor {
+   }
+ 
+   fn claim_runnable(&self) -> RunnableClaim {
++    if !self.deadlock_state.enabled {
++      return self.claim_unlocked(|| self.pop_lifo_slot().or_else(|| self.steal_one()));
++    }
+     let stop_publication = self.stop.runnable_claim_guard();
+     let runnable = self.pop_lifo_slot().or_else(|| self.steal_one());
+     let stopping = stop_publication.is_stopping();
+@@ -6642,6 +6648,23 @@ impl MultiThreadExecutor {
+     Self::runnable_claim(stopping, runnable)
+   }
+ 
++  /// A claim without the stop-publication mutex, for executors without a
++  /// deadline verdict (the only other reader that needs the claim and its
++  /// stop check to be one critical section). The decision depends only on
++  /// the stop flag read AFTER the take: `publish_stopping` is one Release
++  /// store, so the claim linearizes at that read, either before the stop
++  /// (run) or after it (cancel). The taken runnable belongs to this thread
++  /// from the take on and is run or cancelled here, so none is lost; and
++  /// shutdown waits for generation work and active drainers, not for empty
++  /// queues, so a claim between its take and its read is still waited for.
++  fn claim_unlocked(&self, take: impl FnOnce() -> Option<Runnable>) -> RunnableClaim {
++    let runnable = take();
++    if runnable.is_none() {
++      return RunnableClaim::Empty;
++    }
++    Self::runnable_claim(self.stop.is_stopping(), runnable)
++  }
++
+   fn run_one_fifo_runnable(self: &Arc<Self>) -> bool {
+     let admission = self.begin_deadlock_admission();
+     let claim = self.claim_fifo_runnable();

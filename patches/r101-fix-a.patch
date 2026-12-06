@@ -1,0 +1,47 @@
+--- a/crates/rolldown_utils/src/futures.rs
++++ b/crates/rolldown_utils/src/futures.rs
+@@ -92,6 +92,12 @@
+     }
+     // macOS XNU/APFS hits vnode and namecache lock contention past ~4 concurrent reader threads,
+     // whereas Linux VFS (lockless RCU dcache walk) scales well with available CPU parallelism.
++    // On a small machine the readers share the cores with the workers, and a warm-cache read
++    // costs CPU too, so more readers than half the cores only wait for a CPU and cost the
++    // workers a wake-up per read. Use half the cores there (at least 1).
++    if available_parallelism < 2 * MIN_SCALED_IO_SHARDS {
++      return (available_parallelism / 2).max(1);
++    }
+     if is_macos {
+       MACOS_DEFAULT_IO_SHARDS
+     } else {
+@@ -256,18 +262,29 @@
+     fn macos_defaults_to_four_shards() {
+       assert_eq!(resolve_io_shards(None, 14, true), 4);
+       assert_eq!(resolve_io_shards(None, 36, true), 4);
+-      assert_eq!(resolve_io_shards(None, 2, true), 4);
++      assert_eq!(resolve_io_shards(None, 8, true), 4);
+     }
+ 
+     #[test]
+     fn non_macos_scales_with_available_parallelism() {
+-      assert_eq!(resolve_io_shards(None, 2, false), 4);
+       assert_eq!(resolve_io_shards(None, 8, false), 8);
++      assert_eq!(resolve_io_shards(None, 8, false), 8);
+       assert_eq!(resolve_io_shards(None, 16, false), 16);
+       assert_eq!(resolve_io_shards(None, 64, false), 32);
+     }
+ 
+     #[test]
++    fn small_machines_use_half_the_cores() {
++      for is_macos in [true, false] {
++        assert_eq!(resolve_io_shards(None, 1, is_macos), 1);
++        assert_eq!(resolve_io_shards(None, 2, is_macos), 1);
++        assert_eq!(resolve_io_shards(None, 3, is_macos), 1);
++        assert_eq!(resolve_io_shards(None, 4, is_macos), 2);
++        assert_eq!(resolve_io_shards(None, 7, is_macos), 3);
++      }
++    }
++
++    #[test]
+     fn respects_env_override() {
+       assert_eq!(resolve_io_shards(Some("12"), 36, true), 12);
+       assert_eq!(resolve_io_shards(Some("1"), 16, false), 1);
