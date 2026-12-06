@@ -1,0 +1,54 @@
+--- a/src/sleep/mod.rs
++++ b/src/sleep/mod.rs
+@@ -53,8 +53,16 @@
+     condvar: Condvar,
+ }
+ 
+-const ROUNDS_UNTIL_SLEEPY: u32 = 32;
+-const ROUNDS_UNTIL_SLEEPING: u32 = ROUNDS_UNTIL_SLEEPY + 1;
++/// Diagnostic override: RAYON_IDLE_ROUNDS (default 32) yield rounds before a worker gets sleepy.
++fn rounds_until_sleepy() -> u32 {
++    static ROUNDS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *ROUNDS.get_or_init(|| {
++        std::env::var("RAYON_IDLE_ROUNDS")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(32)
++    })
++}
+ 
+ impl Sleep {
+     pub(super) fn new(n_threads: usize) -> Sleep {
+@@ -91,18 +99,19 @@
+         latch: &CoreLatch,
+         has_injected_jobs: impl FnOnce() -> bool,
+     ) {
+-        if idle_state.rounds < ROUNDS_UNTIL_SLEEPY {
++        let sleepy = rounds_until_sleepy();
++        if idle_state.rounds < sleepy {
+             thread::yield_now();
+             idle_state.rounds += 1;
+-        } else if idle_state.rounds == ROUNDS_UNTIL_SLEEPY {
++        } else if idle_state.rounds == sleepy {
+             idle_state.jobs_counter = self.announce_sleepy();
+             idle_state.rounds += 1;
+             thread::yield_now();
+-        } else if idle_state.rounds < ROUNDS_UNTIL_SLEEPING {
++        } else if idle_state.rounds < sleepy + 1 {
+             idle_state.rounds += 1;
+             thread::yield_now();
+         } else {
+-            debug_assert_eq!(idle_state.rounds, ROUNDS_UNTIL_SLEEPING);
++            debug_assert_eq!(idle_state.rounds, sleepy + 1);
+             self.sleep(idle_state, latch, has_injected_jobs);
+         }
+     }
+@@ -318,7 +327,7 @@
+     }
+ 
+     fn wake_partly(&mut self) {
+-        self.rounds = ROUNDS_UNTIL_SLEEPY;
++        self.rounds = rounds_until_sleepy();
+         self.jobs_counter = JobsEventCounter::DUMMY;
+     }
+ }
