@@ -1,0 +1,29 @@
+diff --git a/crates/rolldown_utils/src/futures.rs b/crates/rolldown_utils/src/futures.rs
+index 0b83c8a..70bcc89 100644
+--- a/crates/rolldown_utils/src/futures.rs
++++ b/crates/rolldown_utils/src/futures.rs
+@@ -133,7 +133,24 @@ mod io_pool {
+       .map(|worker| &worker.sender)
+   }
+ 
++  // Test hook (r101 check): ROLLDOWN_TEST_READ_DELAY_US makes each read wait that long on its
++  // reader before it runs, like a read from slow storage. Unset or 0: no change.
++  static TEST_READ_DELAY: LazyLock<Option<std::time::Duration>> = LazyLock::new(|| {
++    std::env::var("ROLLDOWN_TEST_READ_DELAY_US")
++      .ok()
++      .and_then(|v| v.parse::<u64>().ok())
++      .filter(|&us| us > 0)
++      .map(std::time::Duration::from_micros)
++  });
++
+   pub(super) fn submit(read: ReadJob) {
++    let read: ReadJob = match *TEST_READ_DELAY {
++      Some(delay) => Box::new(move || {
++        std::thread::sleep(delay);
++        read();
++      }),
++      None => read,
++    };
+     let slots = WORKERS.len();
+     let idx = NEXT.fetch_add(1, Ordering::Relaxed) % slots;
+     if let Some(tx) = worker_sender(idx) {
