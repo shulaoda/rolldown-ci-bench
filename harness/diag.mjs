@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url';
 
 import { bindingFileName, isWin, readJson, run, writeJson } from './common.mjs';
 import { runnerInfo, runnerLine } from './machine.mjs';
+import { perfCategories, threadKindOfComm } from './diag-perfcat.mjs';
 import { compareRatios, median } from './stats.mjs';
 
 // DIAG_JSON (a JSON object from the workflow input) sets DIAG_* variables.
@@ -168,6 +169,10 @@ function runOnce(item, variant, round, kind) {
   const traceFile = path.join(work, 'trace.csv');
   for (const f of [usageFile, diagFile, traceFile]) fs.rmSync(f, { force: true });
   const traceEnv = process.env.DIAG_TRACE === '1' ? { NAPI_HOOK_TRACE: traceFile } : {};
+  // Runtime event counters from builds with patches/r101-rt-diag.patch (NAPI_RT_STATS).
+  const statsFile = path.join(work, 'rtstats.txt');
+  fs.rmSync(statsFile, { force: true });
+  if (process.env.DIAG_RTSTATS === '1') traceEnv.NAPI_RT_STATS = statsFile;
   const fd = fs.openSync(logFile, 'w');
   const child = spawnSync(python, [rtime, usageFile, process.execPath, ...ITEMS[item].args(pkgDir)], {
     cwd: benchDir,
@@ -178,6 +183,19 @@ function runOnce(item, variant, round, kind) {
   const sample = child.status === 0 && fs.existsSync(usageFile) ? readJson(usageFile) : { code: -1 };
   sample.round = round;
   if (sample.code === 0 && fs.existsSync(diagFile)) sample.diag = readJson(diagFile);
+  if (sample.code === 0 && fs.existsSync(statsFile)) {
+    // "<thread name prefix>\t<counter>\t<value>" lines; summed over thread kinds here.
+    const stats = {};
+    for (const line of fs.readFileSync(statsFile, 'utf8').split('\n')) {
+      const [who, name, value] = line.split('\t');
+      if (!name) continue;
+      const kind = who.startsWith('rolldown-runtim') ? 'pool' : who.startsWith('rolldown-io') ? 'io' : 'other';
+      (stats[kind] ??= {})[name] = ((stats[kind] ?? {})[name] ?? 0) + Number(value);
+      stats.all = stats.all ?? {};
+      stats.all[name] = (stats.all[name] ?? 0) + Number(value);
+    }
+    sample.rtstats = stats;
+  }
   if (sample.code === 0 && fs.existsSync(traceFile)) {
     sample.trace = analyzeTrace(traceFile, item.startsWith('hook') ? Number(plan.hookBuilds) : 0);
     // Keep one raw trace per item and variant.
@@ -282,11 +300,12 @@ function perfPass() {
   for (const item of items) {
     out[item] = {};
     for (const v of variants) {
-      const acc = { runs: 0, comm: {}, sym: {} };
+      const acc = { runs: 0, comm: {}, sym: {}, cat: {} };
+      const cg = process.env.DIAG_PERF_CG === '1';
       for (let i = 0; i < 3; i++) {
         const data = path.join(work, 'perf.data');
         fs.rmSync(data, { force: true });
-        const r = spawnSync('perf', ['record', '-q', '-F', '1999', '-e', 'cpu-clock', '-o', data, '--', process.execPath, ...ITEMS[item].args(installed[v.build])], {
+        const r = spawnSync('perf', ['record', '-q', '-F', cg ? '999' : '1999', '-e', 'cpu-clock', ...(cg ? ['-g'] : []), '-o', data, '--', process.execPath, ...ITEMS[item].args(installed[v.build])], {
           cwd: benchDir,
           env: { ...process.env, ...ITEMS[item].env, PKG: installed[v.build], ...v.env },
           stdio: 'ignore',
@@ -294,6 +313,18 @@ function perfPass() {
         if (r.status !== 0) continue;
         const rep = spawnSync('perf', ['report', '-i', data, '--stdio', '--no-children', '-n', '--sort', 'comm,dso,sym', '-t', '^'], { encoding: 'utf8', maxBuffer: 1 << 28 });
         acc.runs++;
+        if (cg) {
+          // Call graphs: samples per thread kind and scheduler category (diag-perfcat.mjs).
+          const script = spawnSync('perf', ['script', '-i', data, '-F', 'comm,ip,sym', '--no-inline'], { encoding: 'utf8', maxBuffer: 1 << 30 });
+          const cats = perfCategories(script.stdout ?? '', threadKindOfComm);
+          for (const [kind, byCat] of Object.entries(cats)) {
+            for (const [cat, n] of Object.entries(byCat)) {
+              const key = `${kind}\t${cat}`;
+              acc.cat[key] = (acc.cat[key] ?? 0) + n;
+            }
+          }
+          if (i === 0) fs.writeFileSync(path.join(outDir, `perf-script.${item}.${v.name}.txt`), (script.stdout ?? '').slice(0, 64 << 20));
+        }
         for (const line of (rep.stdout ?? '').split('\n')) {
           if (!line || line.startsWith('#')) continue;
           const f = line.split('^').map((x) => x.trim());
@@ -383,6 +414,22 @@ for (const item of plan.items) {
   lines.push('');
 }
 
+// Runtime event counters (patches/r101-rt-diag.patch builds), median per run, all threads.
+for (const item of plan.items) {
+  const withStats = variants.filter((v) => ok(item, v).some((s) => s.rtstats));
+  if (!withStats.length) continue;
+  const names = [...new Set(withStats.flatMap((v) => ok(item, v).flatMap((s) => Object.keys(s.rtstats?.all ?? {}))))];
+  lines.push(`### ${item}: runtime counters per run (median; all threads / pool threads)`, '', `| counter | ${withStats.map((v) => v.name).join(' | ')} |`, `|---|${'---|'.repeat(withStats.length)}`);
+  for (const name of names) {
+    const cell = (v) => {
+      const ss = ok(item, v).filter((s) => s.rtstats);
+      return `${median(ss.map((s) => s.rtstats.all?.[name] ?? 0)).toFixed(0)} / ${median(ss.map((s) => s.rtstats.pool?.[name] ?? 0)).toFixed(0)}`;
+    };
+    lines.push(`| ${name} | ${withStats.map(cell).join(' | ')} |`);
+  }
+  lines.push('');
+}
+
 const traced = plan.items.filter((item) => variants.some((v) => ok(item, v).some((s) => s.trace)));
 for (const item of traced) {
   lines.push(`### ${item}: per-call segments (napi trace), medians over runs of the per-run value, ns`, '', ...header());
@@ -425,7 +472,18 @@ if (result.perf) {
   for (const [item, byVariant] of Object.entries(result.perf)) {
     const base = variants[0].name;
     const per = (acc, key, field) => (acc && acc.runs ? (acc[field][key] ?? 0) / acc.runs : 0);
-    lines.push(`### perf ${item}: cpu-clock samples per run (1999 Hz, so 1 sample ~ 0.5 ms)`, '');
+    const hz = process.env.DIAG_PERF_CG === '1' ? 999 : 1999;
+    lines.push(`### perf ${item}: cpu-clock samples per run (${hz} Hz, so 1 sample ~ ${(1000 / hz).toFixed(1)} ms)`, '');
+    const cats = [...new Set(Object.values(byVariant).flatMap((acc) => Object.keys(acc.cat ?? {})))].sort();
+    if (cats.length) {
+      lines.push('Samples per thread kind and scheduler category (call graphs, see harness/diag-perfcat.mjs):', '');
+      lines.push(`| thread kind | category | ${variants.map((v) => v.name).join(' | ')} |`, `|---|---|${'---|'.repeat(variants.length)}`);
+      for (const c of cats) {
+        const [kind, cat] = c.split('\t');
+        lines.push(`| ${kind} | ${cat} | ${variants.map((v) => per(byVariant[v.name], c, 'cat').toFixed(0)).join(' | ')} |`);
+      }
+      lines.push('');
+    }
     const comms = [...new Set(Object.values(byVariant).flatMap((acc) => Object.keys(acc.comm)))].sort();
     lines.push(`| thread | ${variants.map((v) => v.name).join(' | ')} |`, `|---|${'---|'.repeat(variants.length)}`);
     for (const c of comms) lines.push(`| ${c} | ${variants.map((v) => per(byVariant[v.name], c, 'comm').toFixed(0)).join(' | ')} |`);

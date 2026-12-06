@@ -1,0 +1,572 @@
+diff --git a/src/async_runtime.rs b/src/async_runtime.rs
+index e5fcc2d..0c547e0 100644
+--- a/src/async_runtime.rs
++++ b/src/async_runtime.rs
+@@ -40,6 +40,134 @@ use rayon::max_num_threads;
+ #[cfg(napi_runtime_os_threads)]
+ use rayon::{ThreadPool, ThreadPoolBuilder};
+ 
++/// Diagnostic event counters (round 101, not for production). Each thread
++/// counts in its own slots; at process exit the sums per thread-name prefix
++/// are appended to the file named by `NAPI_RT_STATS`.
++#[allow(dead_code)]
++pub(crate) mod rt_diag {
++  use std::sync::atomic::{AtomicU64, Ordering};
++  use std::time::Instant;
++  use crate::sync::{Mutex, MutexGuard};
++  pub(crate) const NAMES: [&str; 40] = [
++    "spawn", "spawn_lock_contended", "complete", "complete_lock_contended",
++    "sched_worker_slot", "sched_worker_displace", "sched_worker_queue", "sched_foreign",
++    "wake_suppressed_in_flight", "wake_parked_driver", "ensure_drainer_call", "ensure_drainer_spawn",
++    "drain_frames", "exit_no_linger", "exit_linger_expiry", "exit_yield_window",
++    "exit_yield_none", "spin", "spin_found", "spin_ns",
++    "linger_park", "linger_woken", "linger_park_ns", "yield_executed",
++    "yield_idle", "finish_rearm", "claim_lock_contended", "claim_empty",
++    "runnable_run", "blocking_queue_lock", "blocking_queue_contended", "chain_wake",
++    "weak_upgrade", "lock_wait_ns", "parked_lock", "parked_lock_contended",
++    "linger_recheck_hit", "budget_exhausted", "frame_ns", "unused",
++  ];
++  pub(crate) const SPAWN: usize = 0; pub(crate) const SPAWN_CONT: usize = 1;
++  pub(crate) const DONE: usize = 2; pub(crate) const DONE_CONT: usize = 3;
++  pub(crate) const SCHED_SLOT: usize = 4; pub(crate) const SCHED_DISPLACE: usize = 5;
++  pub(crate) const SCHED_WORKER_Q: usize = 6; pub(crate) const SCHED_FOREIGN: usize = 7;
++  pub(crate) const WAKE_SUPPRESSED: usize = 8; pub(crate) const WAKE_PARKED: usize = 9;
++  pub(crate) const ENSURE_CALL: usize = 10; pub(crate) const ENSURE_SPAWN: usize = 11;
++  pub(crate) const FRAMES: usize = 12; pub(crate) const EXIT_NO_LINGER: usize = 13;
++  pub(crate) const EXIT_EXPIRY: usize = 14; pub(crate) const EXIT_YIELD_WINDOW: usize = 15;
++  pub(crate) const EXIT_YIELD_NONE: usize = 16; pub(crate) const SPIN: usize = 17;
++  pub(crate) const SPIN_FOUND: usize = 18; pub(crate) const SPIN_NS: usize = 19;
++  pub(crate) const LINGER_PARK: usize = 20; pub(crate) const LINGER_WOKEN: usize = 21;
++  pub(crate) const LINGER_NS: usize = 22; pub(crate) const YIELD_EXEC: usize = 23;
++  pub(crate) const YIELD_IDLE: usize = 24; pub(crate) const FINISH_REARM: usize = 25;
++  pub(crate) const CLAIM_CONT: usize = 26; pub(crate) const CLAIM_EMPTY: usize = 27;
++  pub(crate) const RUN: usize = 28; pub(crate) const BQ_LOCK: usize = 29;
++  pub(crate) const BQ_CONT: usize = 30; pub(crate) const CHAIN_WAKE: usize = 31;
++  pub(crate) const UPGRADE: usize = 32; pub(crate) const LOCK_WAIT_NS: usize = 33;
++  pub(crate) const PD_LOCK: usize = 34; pub(crate) const PD_CONT: usize = 35;
++  pub(crate) const LINGER_RECHECK: usize = 36; pub(crate) const BUDGET: usize = 37;
++  pub(crate) const FRAME_NS: usize = 38;
++
++  struct Slots([AtomicU64; 40]);
++  static ALL: std::sync::Mutex<Vec<(String, &'static Slots)>> = std::sync::Mutex::new(Vec::new());
++  static ONCE: std::sync::Once = std::sync::Once::new();
++  unsafe extern "C" {
++    fn atexit(f: extern "C" fn()) -> i32;
++  }
++  thread_local! {
++    static MINE: &'static Slots = {
++      let slots: &'static Slots = Box::leak(Box::new(Slots(std::array::from_fn(|_| AtomicU64::new(0)))));
++      let name = std::thread::current().name().unwrap_or("unnamed").trim_end_matches(|c: char| c.is_ascii_digit() || c == '-').to_string();
++      ALL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name, slots));
++      ONCE.call_once(|| unsafe {
++        atexit(dump);
++      });
++      slots
++    };
++  }
++  #[inline]
++  pub(crate) fn add(index: usize, value: u64) {
++    let _ = MINE.try_with(|slots| slots.0[index].fetch_add(value, Ordering::Relaxed));
++  }
++  #[inline]
++  pub(crate) fn bump(index: usize) {
++    add(index, 1);
++  }
++  pub(crate) fn since(index: usize, start: Instant) {
++    add(index, start.elapsed().as_nanos() as u64);
++  }
++  pub(crate) struct Timer(usize, Instant);
++  impl Timer {
++    pub(crate) fn new(index: usize) -> Self {
++      Self(index, Instant::now())
++    }
++  }
++  impl Drop for Timer {
++    fn drop(&mut self) {
++      since(self.0, self.1);
++    }
++  }
++  pub(crate) fn lock<'a, T>(mutex: &'a Mutex<T>, contended: usize) -> MutexGuard<'a, T> {
++    match mutex.try_lock() {
++      Ok(guard) => guard,
++      Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
++      Err(std::sync::TryLockError::WouldBlock) => {
++        bump(contended);
++        let start = Instant::now();
++        let guard = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        since(LOCK_WAIT_NS, start);
++        guard
++      }
++    }
++  }
++  extern "C" fn dump() {
++    let Ok(path) = std::env::var("NAPI_RT_STATS") else {
++      return;
++    };
++    let Ok(all) = ALL.try_lock() else {
++      return;
++    };
++    let mut sums: Vec<(String, [u64; 40])> = Vec::new();
++    for (name, slots) in all.iter() {
++      let index = match sums.iter().position(|(n, _)| n == name) {
++        Some(index) => index,
++        None => {
++          sums.push((name.clone(), [0; 40]));
++          sums.len() - 1
++        }
++      };
++      for (i, slot) in slots.0.iter().enumerate() {
++        sums[index].1[i] += slot.load(Ordering::Relaxed);
++      }
++    }
++    let mut out = String::new();
++    for (name, values) in &sums {
++      for (i, value) in values.iter().enumerate() {
++        if *value != 0 {
++          out.push_str(&format!("{name}\t{}\t{value}\n", NAMES[i]));
++        }
++      }
++    }
++    use std::io::Write;
++    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++      let _ = file.write_all(out.as_bytes());
++    }
++  }
++}
++
+ /// Stable scheduler identities are equality capabilities. Exhaustion must fail
+ /// before reuse can authorize a stale handle or collide in an indexed queue.
+ fn next_unique_id(counter: &AtomicU64, exhausted: &'static str) -> u64 {
+@@ -2703,10 +2831,7 @@ impl GenerationStop {
+   fn runnable_claim_guard(&self) -> GenerationStopPublicationGuard<'_> {
+     GenerationStopPublicationGuard {
+       stop: self,
+-      _publication: self
+-        .publication
+-        .lock()
+-        .unwrap_or_else(std::sync::PoisonError::into_inner),
++      _publication: rt_diag::lock(&self.publication, rt_diag::CLAIM_CONT),
+     }
+   }
+ 
+@@ -2872,12 +2997,11 @@ impl GenerationWork {
+     })
+   }
+ 
++  #[inline(never)]
+   fn try_register_async(self: &Arc<Self>) -> Option<(AbortRegistration, GenerationWorkGuard)> {
+     let (abort_handle, abort_registration) = AbortHandle::new_pair();
+-    let mut state = self
+-      .state
+-      .lock()
+-      .unwrap_or_else(std::sync::PoisonError::into_inner);
++    rt_diag::bump(rt_diag::SPAWN);
++    let mut state = rt_diag::lock(&self.state, rt_diag::SPAWN_CONT);
+     if state.closed {
+       return None;
+     }
+@@ -2985,6 +3109,7 @@ struct GenerationWorkGuard {
+ }
+ 
+ impl Drop for GenerationWorkGuard {
++  #[inline(never)]
+   fn drop(&mut self) {
+     // The removed handle is usually the last owner of the task's abort state,
+     // so dropping it frees memory and drops the waker parked there. Neither
+@@ -2992,11 +3117,8 @@ impl Drop for GenerationWorkGuard {
+     // on `wasm32-wasip1-threads` a trap in there unwinds nothing, which
+     // would leave the lock held for good.
+     let abort_handle = {
+-      let mut state = self
+-        .work
+-        .state
+-        .lock()
+-        .unwrap_or_else(std::sync::PoisonError::into_inner);
++      rt_diag::bump(rt_diag::DONE);
++      let mut state = rt_diag::lock(&self.work.state, rt_diag::DONE_CONT);
+       let abort_handle = self
+         .task_id
+         .and_then(|task_id| state.abort_handles.remove(&task_id));
+@@ -5976,6 +6098,7 @@ impl MultiThreadExecutor {
+     {
+       match LIFO_SLOT.with(std::cell::Cell::take) {
+         None => {
++          rt_diag::bump(rt_diag::SCHED_SLOT);
+           LIFO_SLOT.with(|slot| slot.set(Some((self.id, runnable))));
+           if let Some(admission) = admission.as_mut() {
+             admission.mark_published();
+@@ -5987,6 +6110,7 @@ impl MultiThreadExecutor {
+         // with a normal wake so other workers can pick it up.
+         Some((id, displaced)) if id == self.id => {
+           LIFO_SLOT.with(|slot| slot.set(Some((self.id, runnable))));
++          rt_diag::bump(rt_diag::SCHED_DISPLACE);
+           self.push_to_queue_and_wake(displaced, true);
+           if let Some(admission) = admission.as_mut() {
+             admission.mark_published();
+@@ -6007,6 +6131,7 @@ impl MultiThreadExecutor {
+     let on_worker = IN_SCHEDULER_DRIVER
+       .with(std::cell::Cell::get)
+       .is_some_and(|role| role.executor_id == self.id);
++    rt_diag::bump(if on_worker { rt_diag::SCHED_WORKER_Q } else { rt_diag::SCHED_FOREIGN });
+     self.push_to_queue_and_wake(runnable, on_worker);
+     if let Some(admission) = admission.as_mut() {
+       admission.mark_published();
+@@ -6017,6 +6142,7 @@ impl MultiThreadExecutor {
+   /// displaced/flushed slot runnables, whose `runnable_scheduled` accounting
+   /// already happened at their original schedule). `local` selects
+   /// [`Self::local`] for work a pool worker of this executor scheduled.
++  #[inline(never)]
+   fn push_to_queue_and_wake(self: &Arc<Self>, runnable: Runnable, local: bool) {
+     if local {
+       self.local.push(runnable);
+@@ -6043,15 +6169,19 @@ impl MultiThreadExecutor {
+   /// compensation). MUST be called AFTER the work was pushed
+   /// under its queue mutex -- see the lost-wakeup argument at
+   /// [`ParkedDrivers::wake_one`].
++  #[inline(never)]
+   fn wake_for_new_work(self: &Arc<Self>) {
+     // Pairs with the SeqCst fence after the push and the SeqCst decrement in
+     // `resolve_wake_in_flight`: either that driver sees this push, or this
+     // load sees its decrement and wakes someone.
+     if self.in_flight.load(Ordering::SeqCst) > 0 {
++      rt_diag::bump(rt_diag::WAKE_SUPPRESSED);
+       return;
+     }
+     if !self.parked_drivers.wake_one_counted(&self.in_flight) {
+       self.ensure_drainer();
++    } else {
++      rt_diag::bump(rt_diag::WAKE_PARKED);
+     }
+   }
+ 
+@@ -6061,6 +6191,10 @@ impl MultiThreadExecutor {
+   fn resolve_wake_in_flight(self: &Arc<Self>) {
+     self.in_flight.fetch_sub(1, Ordering::SeqCst);
+     if self.injector.len() + self.local.len() > 1
++      && {
++        rt_diag::bump(rt_diag::CHAIN_WAKE);
++        true
++      }
+       && !self.parked_drivers.wake_one_counted(&self.in_flight)
+     {
+       self.ensure_drainer();
+@@ -6146,7 +6280,9 @@ impl MultiThreadExecutor {
+     })
+   }
+ 
++  #[inline(never)]
+   fn ensure_drainer(self: &Arc<Self>) {
++    rt_diag::bump(rt_diag::ENSURE_CALL);
+     // No `in_flight` check here: blocking work starts its drainer through this
+     // too, and `resolve_wake_in_flight` looks only at the runnable queue.
+     loop {
+@@ -6160,6 +6296,7 @@ impl MultiThreadExecutor {
+         .is_ok()
+       {
+         let executor = Arc::clone(self);
++        rt_diag::bump(rt_diag::ENSURE_SPAWN);
+         self.pool.spawn_fifo(move || executor.drain());
+         return;
+       }
+@@ -6188,6 +6325,8 @@ impl MultiThreadExecutor {
+     // covers unwinds, which should be impossible (runnables and blocking
+     // wrappers are catch_unwind'd) but must not lose a task if they happen.
+     let _slot_backstop = LifoSlotFlushGuard(&self);
++    rt_diag::bump(rt_diag::FRAMES);
++    let _frame_timer = rt_diag::Timer::new(rt_diag::FRAME_NS);
+ 
+     let linger_budget = self.drain_linger.filter(|_| on_pool_worker && !nested);
+     // Linger state (parker + generation-stop registration), created lazily on
+@@ -6246,6 +6385,7 @@ impl MultiThreadExecutor {
+         // through to `finish_draining`, whose own post-decrement re-check
+         // remains the existing final net for pushes racing the exit.
+         let Some(budget) = linger_budget else {
++          rt_diag::bump(rt_diag::EXIT_NO_LINGER);
+           break 'frame;
+         };
+         if self.stop.is_stopping() {
+@@ -6273,6 +6413,7 @@ impl MultiThreadExecutor {
+           // after its park.
+           #[cfg(test)]
+           self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
++          rt_diag::bump(rt_diag::EXIT_EXPIRY);
+           break 'frame;
+         }
+         // Only a drainer that would linger spins, and never past its deadline.
+@@ -6288,6 +6429,7 @@ impl MultiThreadExecutor {
+         if now >= deadline {
+           #[cfg(test)]
+           self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
++          rt_diag::bump(rt_diag::EXIT_EXPIRY);
+           break 'frame;
+         }
+         let state = match &linger {
+@@ -6300,6 +6442,7 @@ impl MultiThreadExecutor {
+           .drain_linger_registrations
+           .fetch_add(1, Ordering::SeqCst);
+         if self.has_queued_work_for_role(true) {
++          rt_diag::bump(rt_diag::LINGER_RECHECK);
+           self.parked_drivers.deregister(&state.parker);
+           self.take_counted_wake(&state.parker);
+           continue 'frame;
+@@ -6313,7 +6456,13 @@ impl MultiThreadExecutor {
+           self.take_counted_wake(&state.parker);
+           break 'frame;
+         }
++        rt_diag::bump(rt_diag::LINGER_PARK);
++        let park_start = Instant::now();
+         let woken = state.parker.park_timeout(deadline - now);
++        rt_diag::since(rt_diag::LINGER_NS, park_start);
++        if woken {
++          rt_diag::bump(rt_diag::LINGER_WOKEN);
++        }
+         self.parked_drivers.deregister(&state.parker);
+         self.take_counted_wake(&state.parker);
+         if woken || state.parker.consume_permit() || self.has_queued_work_for_role(true) {
+@@ -6325,6 +6474,7 @@ impl MultiThreadExecutor {
+         // permanently left the registry for this idle episode.
+         #[cfg(test)]
+         self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
++        rt_diag::bump(rt_diag::EXIT_EXPIRY);
+         break 'frame;
+       }
+       // Budget exhausted. Leaving the frame lets pending rayon work run, but each
+@@ -6333,11 +6483,13 @@ impl MultiThreadExecutor {
+       // keeps draining; the window bounds how long a rayon wait below this frame
+       // is held up. The slot is flushed first so the job cannot strand it, and the
+       // job runs in plain rayon state. A nested frame takes the plain exit.
++      rt_diag::bump(rt_diag::BUDGET);
+       if nested {
+         break 'frame;
+       }
+       let now = Instant::now();
+       if now >= *yield_window.get_or_insert(now + IN_PLACE_YIELD_WINDOW) {
++        rt_diag::bump(rt_diag::EXIT_YIELD_WINDOW);
+         break 'frame;
+       }
+       self.flush_lifo_slot();
+@@ -6349,8 +6501,18 @@ impl MultiThreadExecutor {
+         self.pool.yield_now()
+       };
+       match yielded {
+-        Some(_) => continue 'frame,
+-        None => break 'frame,
++        Some(rayon::Yield::Executed) => {
++          rt_diag::bump(rt_diag::YIELD_EXEC);
++          continue 'frame;
++        }
++        Some(_) => {
++          rt_diag::bump(rt_diag::YIELD_IDLE);
++          continue 'frame;
++        }
++        None => {
++          rt_diag::bump(rt_diag::EXIT_YIELD_NONE);
++          break 'frame;
++        }
+       }
+     }
+ 
+@@ -6364,6 +6526,7 @@ impl MultiThreadExecutor {
+   /// lingers, counted in `in_flight`, so a push from another thread (the JS
+   /// thread, a file reader) needs no wake syscall. Returns `true` when work
+   /// arrived.
++  #[inline(never)]
+   fn spin_for_work(self: &Arc<Self>, budget: Duration) -> bool {
+     if budget.is_zero()
+       || self
+@@ -6374,6 +6537,8 @@ impl MultiThreadExecutor {
+       return false;
+     }
+     self.in_flight.fetch_add(1, Ordering::SeqCst);
++    rt_diag::bump(rt_diag::SPIN);
++    let spin_start = Instant::now();
+     let deadline = Instant::now() + budget;
+     let mut found = false;
+     'spin: loop {
+@@ -6388,6 +6553,10 @@ impl MultiThreadExecutor {
+         break;
+       }
+     }
++    rt_diag::since(rt_diag::SPIN_NS, spin_start);
++    if found {
++      rt_diag::bump(rt_diag::SPIN_FOUND);
++    }
+     self.spinning.store(false, Ordering::Release);
+     // A push that saw this count skipped its wake: decrement, then look again
+     // (`resolve_wake_in_flight`), and wake the next driver if more is queued.
+@@ -6420,6 +6589,7 @@ impl MultiThreadExecutor {
+   /// returns (BEFORE `finish_draining`), before a cooperative park, and on
+   /// unwind via `LifoSlotFlushGuard` -- a runnable stranded in a thread-local
+   /// slot while its thread leaves executor code is a silently lost task.
++  #[inline(never)]
+   fn flush_lifo_slot(self: &Arc<Self>) {
+     let mut admission = self.begin_deadlock_admission();
+     if let Some(runnable) = self.pop_lifo_slot() {
+@@ -6443,6 +6613,7 @@ impl MultiThreadExecutor {
+     }
+   }
+ 
++  #[inline(never)]
+   fn finish_draining(self: &Arc<Self>) {
+     // LIFO-slot invariant: this re-check reads only the
+     // SHARED queues -- per-worker slots are invisible to it, and that is
+@@ -6456,12 +6627,13 @@ impl MultiThreadExecutor {
+     self.active_drainers.fetch_sub(1, Ordering::AcqRel);
+     let has_runnable = self.has_queued_runnable();
+     let has_blocking = self.active_blocking.load(Ordering::Acquire) < self.max_blocking
+-      && !self
+-        .blocking_queue
+-        .lock()
+-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+-        .is_empty();
++      && !{
++        rt_diag::bump(rt_diag::BQ_LOCK);
++        rt_diag::lock(&self.blocking_queue, rt_diag::BQ_CONT)
++      }
++      .is_empty();
+     if has_runnable || has_blocking {
++      rt_diag::bump(rt_diag::FINISH_REARM);
+       self.ensure_drainer();
+     }
+     // The lock is still taken unconditionally: it is the release edge that
+@@ -6558,10 +6730,12 @@ impl MultiThreadExecutor {
+   ) -> bool {
+     match claim {
+       RunnableClaim::Empty => {
++        rt_diag::bump(rt_diag::CLAIM_EMPTY);
+         drop(admission);
+         false
+       }
+       RunnableClaim::Run(runnable) => {
++        rt_diag::bump(rt_diag::RUN);
+         #[cfg(test)]
+         run_multi_thread_work_claimed_test_hook();
+         self.run_runnable(runnable, admission);
+@@ -6587,6 +6761,7 @@ impl MultiThreadExecutor {
+   /// Lock-free single-item steal from the shared injector, retrying the
+   /// transient `Steal::Retry` contention state. Replaces the former
+   /// `queue.lock().pop_front()`; `Injector` preserves FIFO order.
++  #[inline(never)]
+   fn steal_one(&self) -> Option<Runnable> {
+     fn steal_from(queue: &Injector<Runnable>) -> Option<Runnable> {
+       loop {
+@@ -6634,6 +6809,7 @@ impl MultiThreadExecutor {
+     Self::runnable_claim(stopping, runnable)
+   }
+ 
++  #[inline(never)]
+   fn claim_runnable(&self) -> RunnableClaim {
+     let stop_publication = self.stop.runnable_claim_guard();
+     let runnable = self.pop_lifo_slot().or_else(|| self.steal_one());
+@@ -6685,6 +6861,7 @@ impl MultiThreadExecutor {
+   /// Run one fair scheduler unit. Runnable locality remains the normal
+   /// priority, but a continuously hot runnable stream must yield one quantum
+   /// to the blocking FIFO.
++  #[inline(never)]
+   fn run_one_fair(self: &Arc<Self>, runnable_streak: &mut usize) -> bool {
+     self.run_one_fair_with_exact(runnable_streak, None)
+   }
+@@ -7165,11 +7342,11 @@ impl MultiThreadExecutor {
+     }
+     can_run_blocking
+       && self.active_blocking.load(Ordering::Acquire) < self.max_blocking
+-      && !self
+-        .blocking_queue
+-        .lock()
+-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+-        .is_empty()
++      && !{
++        rt_diag::bump(rt_diag::BQ_LOCK);
++        rt_diag::lock(&self.blocking_queue, rt_diag::BQ_CONT)
++      }
++      .is_empty()
+   }
+ 
+   fn compensate_queued_work_wake(self: &Arc<Self>, can_run_blocking: bool) {
+@@ -7223,6 +7400,7 @@ impl MultiThreadExecutor {
+   /// Pop the next queued blocking job FIFO within the cap. Any blocking-capable
+   /// driver may run any job within `max_blocking`; only the over-cap escape is
+   /// restricted to an exact dependency id.
++  #[inline(never)]
+   fn take_blocking(&self) -> Option<(BlockingClosure, Option<MultiThreadDeadlockAdmissionGuard>)> {
+     let admission = self.begin_deadlock_admission();
+     loop {
+@@ -7230,10 +7408,8 @@ impl MultiThreadExecutor {
+       if active >= self.max_blocking {
+         return None;
+       }
+-      let mut queue = self
+-        .blocking_queue
+-        .lock()
+-        .unwrap_or_else(std::sync::PoisonError::into_inner);
++      rt_diag::bump(rt_diag::BQ_LOCK);
++      let mut queue = rt_diag::lock(&self.blocking_queue, rt_diag::BQ_CONT);
+       if queue.closed || self.stop.is_stopping() || queue.is_empty() {
+         return None;
+       }
+@@ -7594,6 +7770,7 @@ impl DriverParker {
+   /// A `false` return has retracted the SLEEPING claim and left the parker
+   /// EMPTY, so the caller may park again. Used by the deadline-based deadlock
+   /// detection.
++  #[inline(never)]
+   fn park_timeout(&self, timeout: Duration) -> bool {
+     if self.consume_permit() {
+       return true;
+@@ -7960,12 +8137,11 @@ impl ParkedDrivers {
+   /// Remove `parker` if still registered. `wake_one` removes the parkers it
+   /// pops, while a direct future-wake does not, so drivers call this after
+   /// every park (and after a re-check aborts one).
++  #[inline(never)]
+   fn deregister(&self, parker: &Arc<DriverParker>) {
+     let removed = {
+-      let mut parked = self
+-        .parked
+-        .lock()
+-        .unwrap_or_else(std::sync::PoisonError::into_inner);
++      rt_diag::bump(rt_diag::PD_LOCK);
++      let mut parked = rt_diag::lock(&self.parked, rt_diag::PD_CONT);
+       let removed = parked
+         .iter()
+         .position(|candidate| Arc::ptr_eq(&candidate.parker, parker))
+@@ -7976,11 +8152,10 @@ impl ParkedDrivers {
+     drop(removed);
+   }
+ 
++  #[inline(never)]
+   fn register_linger(&self, parker: &Arc<DriverParker>) {
+-    let mut parked = self
+-      .parked
+-      .lock()
+-      .unwrap_or_else(std::sync::PoisonError::into_inner);
++    rt_diag::bump(rt_diag::PD_LOCK);
++    let mut parked = rt_diag::lock(&self.parked, rt_diag::PD_CONT);
+     parked.push(ParkedDriver {
+       parker: Arc::clone(parker),
+       can_run_blocking: true,
+@@ -7992,15 +8167,14 @@ impl ParkedDrivers {
+ 
+   /// `wake_one`, but a lingering drainer it wakes counts in `in_flight` until
+   /// that drainer resolves it (`MultiThreadExecutor::take_counted_wake`).
++  #[inline(never)]
+   fn wake_one_counted(&self, in_flight: &AtomicUsize) -> bool {
+     if self.count.load(Ordering::SeqCst) == 0 {
+       return false;
+     }
+     let driver = {
+-      let mut parked = self
+-        .parked
+-        .lock()
+-        .unwrap_or_else(std::sync::PoisonError::into_inner);
++      rt_diag::bump(rt_diag::PD_LOCK);
++      let mut parked = rt_diag::lock(&self.parked, rt_diag::PD_CONT);
+       let driver = parked.pop();
+       self.count.store(parked.len(), Ordering::SeqCst);
+       // Under the registry lock: the drainer takes the flag only after its
+@@ -10851,6 +11025,7 @@ impl WeakRuntimeExecutor {
+       }
+       #[cfg(napi_runtime_os_threads)]
+       Self::MultiThread(executor) => {
++        rt_diag::bump(rt_diag::UPGRADE);
+         if let Some(executor) = executor.upgrade() {
+           executor.schedule(runnable);
+         }
