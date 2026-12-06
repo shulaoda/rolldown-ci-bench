@@ -1,0 +1,293 @@
+--- a/src/bindgen_runtime/js_values/promise.rs
++++ b/src/bindgen_runtime/js_values/promise.rs
+@@ -33,6 +33,7 @@
+ /// If you want to use raw JavaScript `Promise` API, you can use the [`PromiseRaw`](./PromiseRaw) instead.
+ pub struct Promise<T: 'static + FromNapiValue> {
+   value: Pin<Box<Receiver<Result<T>>>>,
++  trace: usize,
+ }
+ 
+ impl<T: FromNapiValue> TypeName for Promise<T> {
+@@ -64,11 +65,14 @@
+     let promise_object = unsafe { PromiseRaw::<T>::from_napi_value(env, napi_val)? };
+     let tx_box = Rc::new(Cell::new(Some(tx)));
+     let tx_in_catch = tx_box.clone();
++    let trace = hook_trace::current();
+     promise_object
+       .then(move |ctx| {
+         if let Some(sender) = tx_box.replace(None) {
++          hook_trace::stamp(trace, hook_trace::THEN);
+           // no need to handle the send error here, the receiver has been dropped
+           let _ = sender.send(Ok(ctx.value));
++          hook_trace::stamp(trace, hook_trace::THEN_SENT);
+         }
+         Ok(())
+       })?
+@@ -85,6 +89,7 @@
+ 
+     Ok(Promise {
+       value: Box::pin(rx),
++      trace,
+     })
+   }
+ }
+@@ -93,12 +98,158 @@
+   type Output = Result<T>;
+ 
+   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++    let trace = self.trace;
+     match self.value.as_mut().poll(cx) {
+       Poll::Pending => Poll::Pending,
+-      Poll::Ready(v) => Poll::Ready(
++      Poll::Ready(v) => Poll::Ready({
++        hook_trace::stamp_thread(trace, hook_trace::PREADY, 2);
++
+         v.map_err(|e| Error::new(Status::GenericFailure, format!("{e}")))
+-          .and_then(identity),
+-      ),
++          .and_then(identity)
++      }),
+     }
++  }
++}
++
++/// Opt-in timing of every threadsafe-function call (`NAPI_HOOK_TRACE=<file>`), for diagnostics.
++/// Each call gets an id at submit; the worker and the JS thread stamp a monotonic time (ns since
++/// the first stamp) into its record at each step. The records go to the file at process exit.
++#[doc(hidden)]
++pub mod hook_trace {
++  use std::cell::Cell;
++  use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++  use std::sync::{Mutex, OnceLock};
++  use std::time::Instant;
++
++  pub const SUBMIT: usize = 0;
++  pub const QUEUED: usize = 1;
++  pub const DISPATCH: usize = 2;
++  pub const JS_CALL: usize = 3;
++  pub const JS_RET: usize = 4;
++  pub const SEND: usize = 5;
++  pub const SENT: usize = 6;
++  pub const READY: usize = 7;
++  pub const THEN: usize = 8;
++  pub const THEN_SENT: usize = 9;
++  pub const PREADY: usize = 10;
++  const THREADS: usize = 11;
++  const FIELDS: usize = 12;
++  const NAMES: [&str; FIELDS] = [
++    "submit", "queued", "dispatch", "js_call", "js_ret", "send", "sent", "ready", "then", "then_sent", "pready", "threads",
++  ];
++
++  struct Trace {
++    base: Instant,
++    path: String,
++    next: AtomicUsize,
++    recs: Box<[[AtomicU64; FIELDS]]>,
++    threads: Mutex<Vec<String>>,
++  }
++
++  static TRACE: OnceLock<Option<Trace>> = OnceLock::new();
++  thread_local! {
++    static CURRENT: Cell<usize> = const { Cell::new(0) };
++    static LAST: Cell<usize> = const { Cell::new(0) };
++    static THREAD: Cell<u64> = const { Cell::new(0) };
++  }
++
++  fn trace() -> Option<&'static Trace> {
++    TRACE
++      .get_or_init(|| {
++        let path = std::env::var("NAPI_HOOK_TRACE").ok().filter(|p| !p.is_empty())?;
++        let cap = std::env::var("NAPI_HOOK_TRACE_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 18);
++        // Zeroed pages: only the records that get used are touched. All-zero is a valid AtomicU64.
++        let recs = unsafe { Box::<[[AtomicU64; FIELDS]]>::new_zeroed_slice(cap).assume_init() };
++        #[cfg(unix)]
++        unsafe {
++          libc::atexit(dump);
++        }
++        Some(Trace { base: Instant::now(), path, next: AtomicUsize::new(1), recs, threads: Mutex::new(Vec::new()) })
++      })
++      .as_ref()
++  }
++
++  fn now(t: &Trace) -> u64 {
++    t.base.elapsed().as_nanos() as u64 + 1
++  }
++
++  fn thread_index(t: &Trace) -> u64 {
++    THREAD.with(|c| {
++      if c.get() == 0 {
++        let mut names = t.threads.lock().unwrap_or_else(|e| e.into_inner());
++        let name = std::thread::current().name().map(str::to_owned);
++        names.push(name.unwrap_or_else(|| format!("tid{:?}", std::thread::current().id())));
++        c.set(names.len() as u64);
++      }
++      c.get()
++    })
++  }
++
++  /// Worker: a new call. Returns its id (0 = not traced).
++  pub fn begin() -> usize {
++    let Some(t) = trace() else { return 0 };
++    let id = t.next.fetch_add(1, Ordering::Relaxed);
++    if id >= t.recs.len() {
++      return 0;
++    }
++    t.recs[id][SUBMIT].store(now(t), Ordering::Relaxed);
++    t.recs[id][THREADS].fetch_or(thread_index(t), Ordering::Relaxed);
++    LAST.with(|c| c.set(id));
++    id
++  }
++
++  /// Worker: the id of the call this thread submitted last.
++  pub fn last() -> usize {
++    LAST.with(|c| c.replace(0))
++  }
++
++  /// JS thread: the call whose callback runs now.
++  pub fn set_current(id: usize) {
++    CURRENT.with(|c| c.set(id));
++  }
++
++  pub fn current() -> usize {
++    CURRENT.with(Cell::get)
++  }
++
++  pub fn stamp(id: usize, field: usize) {
++    if id == 0 {
++      return;
++    }
++    if let Some(t) = trace() {
++      t.recs[id][field].store(now(t), Ordering::Relaxed);
++    }
++  }
++
++  /// Stamp and remember which thread did it (slot 1 or 2 of the packed thread field).
++  pub fn stamp_thread(id: usize, field: usize, slot: u32) {
++    if id == 0 {
++      return;
++    }
++    if let Some(t) = trace() {
++      t.recs[id][field].store(now(t), Ordering::Relaxed);
++      t.recs[id][THREADS].fetch_or(thread_index(t) << (16 * slot), Ordering::Relaxed);
++    }
++  }
++
++  extern "C" fn dump() {
++    let Some(Some(t)) = TRACE.get() else { return };
++    let n = t.next.load(Ordering::Relaxed).min(t.recs.len());
++    let mut out = String::with_capacity(n * 120);
++    for (i, name) in t.threads.lock().unwrap_or_else(|e| e.into_inner()).iter().enumerate() {
++      out.push_str(&format!("# thread {} {}\n", i + 1, name));
++    }
++    out.push_str("id,");
++    out.push_str(&NAMES.join(","));
++    out.push('\n');
++    for id in 1..n {
++      out.push_str(&id.to_string());
++      for f in 0..FIELDS {
++        out.push(',');
++        out.push_str(&t.recs[id][f].load(Ordering::Relaxed).to_string());
++      }
++      out.push('\n');
++    }
++    let _ = std::fs::write(&t.path, out);
+   }
+ }
+--- a/src/threadsafe_function.rs
++++ b/src/threadsafe_function.rs
+@@ -11,6 +11,7 @@
+ 
+ use futures::channel::oneshot::channel;
+ 
++use crate::bindgen_runtime::hook_trace;
+ use crate::{
+   bindgen_runtime::{FromNapiValue, JsValuesTupleIntoVec, TypeName, Unknown, ValidateNapiValue},
+   check_status, sys, Env, Error, JsError, Result, Status,
+@@ -538,11 +539,14 @@
+       rejected = Some(data);
+       return None;
+     }
+-    let data_ptr = Box::into_raw(Box::new(data));
++    let trace = hook_trace::begin();
++    let data_ptr = Box::into_raw(Box::new((trace, data)));
+     let status =
+       unsafe { sys::napi_call_threadsafe_function(handle.get_raw(), data_ptr.cast(), mode.into()) };
++    hook_trace::stamp(trace, hook_trace::QUEUED);
+     if status != sys::Status::napi_ok {
+-      rejected = Some(*unsafe { Box::from_raw(data_ptr) });
++      let (_, data) = *unsafe { Box::from_raw(data_ptr) };
++      rejected = Some(data);
+     }
+     Some(status)
+   });
+@@ -742,19 +746,26 @@
+           data: value,
+           call_variant: ThreadsafeFunctionCallVariant::WithCallback,
+           callback: Box::new(move |d: Result<Return>, _| {
+-            sender
++            let trace = hook_trace::current();
++            hook_trace::stamp(trace, hook_trace::SEND);
++            let sent = sender
+               .send(d)
+               // The only reason for send to return Err is if the receiver isn't listening
+               // Not hiding the error would result in a napi_fatal_error call, it's safe to ignore it instead.
+-              .or(Ok(()))
++              .or(Ok(()));
++            hook_trace::stamp(trace, hook_trace::SENT);
++            sent
+           }),
+         },
+         ThreadsafeFunctionCallMode::NonBlocking,
+       )
+     }
+     .ok_or_else(|| crate::Error::from_status(Status::Closing))?;
++    let trace = hook_trace::last();
+     check_status!(status, "Threadsafe function call_async_catch failed")?;
+-    receiver.await.map_err(|_| {
++    let received = receiver.await;
++    hook_trace::stamp_thread(trace, hook_trace::READY, 1);
++    received.map_err(|_| {
+       crate::Error::new(
+         Status::GenericFailure,
+         "Receive value from threadsafe function sender failed",
+@@ -919,15 +930,18 @@
+ 
+   let _napi_native_borrow_barrier = crate::bindgen_runtime::NativeBorrowBarrier::new();
+   let callback: &mut R = unsafe { Box::leak(Box::from_raw(context.cast())) };
+-  let val = unsafe {
++  let (trace, val) = unsafe {
+     if CalleeHandled {
+-      *Box::<Result<ThreadsafeFunctionCallJsBackData<T, Return>, ErrorStatus>>::from_raw(
++      *Box::<(usize, Result<ThreadsafeFunctionCallJsBackData<T, Return>, ErrorStatus>)>::from_raw(
+         data.cast(),
+       )
+     } else {
+-      Ok(*Box::<ThreadsafeFunctionCallJsBackData<T, Return>>::from_raw(data.cast()))
++      let (trace, data) =
++        *Box::<(usize, ThreadsafeFunctionCallJsBackData<T, Return>)>::from_raw(data.cast());
++      (trace, Ok(data))
+     }
+   };
++  hook_trace::stamp(trace, hook_trace::DISPATCH);
+ 
+   let mut recv = ptr::null_mut();
+   unsafe { sys::napi_get_undefined(raw_env, &mut recv) };
+@@ -954,7 +968,10 @@
+       None,
+     ),
+   };
++  hook_trace::stamp(trace, hook_trace::JS_CALL);
+   let (status, callback_arg) = call_js_cb_raw(raw_env, js_callback, recv, call, CalleeHandled);
++  hook_trace::stamp(trace, hook_trace::JS_RET);
++  hook_trace::set_current(trace);
+   if let (Some(callback_arg), Some(callback)) = (callback_arg, callback) {
+     let callback_arg = callback_arg
+       .and_then(|return_value| unsafe { Return::from_napi_value(raw_env, return_value) });
+@@ -962,6 +979,7 @@
+       unsafe { sys::napi_fatal_exception(raw_env, JsError::from(err).into_value(raw_env)) };
+     }
+   }
++  hook_trace::set_current(0);
+   handle_call_js_cb_status(status, raw_env)
+ }
+ 
