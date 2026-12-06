@@ -13,52 +13,59 @@ function mulberry32(seed) {
   };
 }
 
-// 95% bootstrap interval of median(b) / median(a) - 1, with a fixed seed so reports repeat.
-export function bootstrapCi(a, b, iterations = 4000) {
+// 95% bootstrap interval of median(ratios) - 1, resampling rounds, with a fixed seed so reports repeat.
+function bootstrapCi(ratios, iterations = 4000) {
   const random = mulberry32(1);
-  const pick = (xs) => xs.map(() => xs[Math.floor(random() * xs.length)]);
-  const ratios = [];
-  for (let i = 0; i < iterations; i++) ratios.push(median(pick(b)) / median(pick(a)) - 1);
-  ratios.sort((x, y) => x - y);
-  return [ratios[Math.floor(iterations * 0.025)], ratios[Math.ceil(iterations * 0.975) - 1]];
+  const out = [];
+  for (let i = 0; i < iterations; i++) out.push(median(ratios.map(() => ratios[Math.floor(random() * ratios.length)])) - 1);
+  out.sort((x, y) => x - y);
+  return [out[Math.floor(iterations * 0.025)], out[Math.ceil(iterations * 0.975) - 1]];
 }
 
-function normalCdf(z) {
-  // Abramowitz and Stegun 7.1.26
-  const t = 1 / (1 + 0.3275911 * (Math.abs(z) / Math.SQRT2));
-  const erf = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-(z * z) / 2);
-  return z >= 0 ? (1 + erf) / 2 : (1 - erf) / 2;
-}
-
-// Two-sided Mann-Whitney U test, normal approximation with tie and continuity corrections.
-export function mannWhitneyP(a, b) {
-  const all = [...a.map((v) => [v, 0]), ...b.map((v) => [v, 1])].sort((x, y) => x[0] - y[0]);
-  const n1 = a.length;
-  const n2 = b.length;
-  const n = n1 + n2;
-  let rankSumA = 0;
-  let ties = 0;
+// Exact two-sided Wilcoxon signed-rank p of the differences d (zeros dropped, ties get mid ranks):
+// the chance that random signs give a rank sum at least as far from the middle.
+export function wilcoxonP(d) {
+  const x = d.filter((v) => v !== 0);
+  const n = x.length;
+  if (n === 0) return 1;
+  const order = x.map((_, i) => i).sort((i, j) => Math.abs(x[i]) - Math.abs(x[j]));
+  const rank2 = new Array(n); // twice the mid rank, so it is an integer
   for (let i = 0; i < n; ) {
     let j = i;
-    while (j + 1 < n && all[j + 1][0] === all[i][0]) j++;
-    const rank = (i + j) / 2 + 1;
-    const count = j - i + 1;
-    ties += count ** 3 - count;
-    for (let k = i; k <= j; k++) if (all[k][1] === 0) rankSumA += rank;
+    while (j + 1 < n && Math.abs(x[order[j + 1]]) === Math.abs(x[order[i]])) j++;
+    for (let k = i; k <= j; k++) rank2[order[k]] = i + j + 2;
     i = j + 1;
   }
-  const u = rankSumA - (n1 * (n1 + 1)) / 2;
-  const sigma = Math.sqrt(((n1 * n2) / 12) * (n + 1 - ties / (n * (n - 1))));
-  if (!sigma) return 1;
-  const z = Math.max(0, Math.abs(u - (n1 * n2) / 2) - 0.5) / sigma;
-  return Math.min(1, 2 * (1 - normalCdf(z)));
+  const total = rank2.reduce((s, r) => s + r, 0);
+  const dist = new Float64Array(total + 1); // chance of each sum of the positive ranks
+  dist[0] = 1;
+  for (const r of rank2) {
+    for (let s = total; s >= r; s--) dist[s] = (dist[s] + dist[s - r]) / 2;
+    for (let s = r - 1; s >= 0; s--) dist[s] /= 2;
+  }
+  const dev = Math.abs(x.reduce((s, v, i) => s + (v > 0 ? rank2[i] : 0), 0) - total / 2);
+  let p = 0;
+  for (let s = 0; s <= total; s++) if (Math.abs(s - total / 2) >= dev - 1e-9) p += dist[s];
+  return Math.min(1, p);
 }
 
-// Compares sample lists a (baseline) and b: median change, 95% CI and p value.
-export function compare(a, b) {
-  if (a.length < 2 || b.length < 2) return null;
-  const change = median(b) / median(a) - 1;
-  const [lo, hi] = bootstrapCi(a, b);
-  const p = mannWhitneyP(a, b);
-  return { change, lo, hi, p, significant: lo > 0 || hi < 0 };
+// One ratio per round (variant / baseline): change = median ratio minus 1, its 95% bootstrap
+// interval over rounds, and the Wilcoxon signed-rank p of the log ratios.
+export function compareRatios(ratios) {
+  if (ratios.length < 2) return null;
+  const [lo, hi] = bootstrapCi(ratios);
+  return { n: ratios.length, change: median(ratios) - 1, lo, hi, p: wilcoxonP(ratios.map(Math.log)) };
+}
+
+// Benjamini-Hochberg adjusted p values (q values), in input order. q <= 0.05 keeps the expected
+// share of false finds among the starred tests at 5% or less.
+export function bhAdjust(ps) {
+  const order = ps.map((_, i) => i).sort((i, j) => ps[i] - ps[j]);
+  const q = new Array(ps.length);
+  let min = 1;
+  for (let k = order.length - 1; k >= 0; k--) {
+    min = Math.min(min, (ps[order[k]] * ps.length) / (k + 1));
+    q[order[k]] = min;
+  }
+  return q;
 }

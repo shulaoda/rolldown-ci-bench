@@ -20,9 +20,13 @@ on:
         required: false
         default: all
       rounds:
-        description: Measured runs per case and variant
+        description: 'Measured runs per case and variant: a number, "balanced" or "<number> balanced" (rounds up to a full Williams period)'
         required: false
         default: '10'
+      aa:
+        description: 'Add the A/A control: a second install of the baseline build, run as the variant "<baseline>-aa"'
+        required: false
+        default: 'true'
       os:
         description: JSON list of runner labels
         required: false
@@ -51,11 +55,12 @@ jobs:
           INPUT_VARIANTS: ${{ inputs.variants }}
           INPUT_CASES: ${{ inputs.cases }}
           INPUT_ROUNDS: ${{ inputs.rounds }}
+          INPUT_AA: ${{ inputs.aa }}
           INPUT_OS: ${{ inputs.os }}
           GITHUB_TOKEN: ${{ github.token }}
 
-  # One job per build and runner. The result is cached by runner, commit and patch, so a later run
-  # with the same build only downloads it.
+  # One job per build and runner. The result is cached by runner, runner image, commit, patch and
+  # build recipe (plan.mjs), so a later run with the same build only downloads it.
   build:
     name: build ${{ matrix.build.name }} on ${{ matrix.os }}
     needs: plan
@@ -73,11 +78,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: image
+        shell: bash
+        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: out
-          key: rcb-build-v1-${{ matrix.os }}-${{ matrix.build.key }}
+          key: rcb-build-v2-${{ matrix.os }}-${{ steps.image.outputs.image }}-${{ matrix.build.key }}
       - name: Fetch rolldown
         if: steps.cache.outputs.cache-hit != 'true'
         shell: bash
@@ -120,7 +128,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: out
-          key: rcb-build-v1-${{ matrix.os }}-${{ matrix.build.key }}
+          key: rcb-build-v2-${{ matrix.os }}-${{ steps.image.outputs.image }}-${{ matrix.build.key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pkg__${{ matrix.os }}__${{ matrix.build.name }}

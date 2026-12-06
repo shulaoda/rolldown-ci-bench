@@ -30,6 +30,16 @@ async function github(url) {
   return response.json();
 }
 
+// What decides the build output besides the commit and patch: the build script and the build job.
+const workflow = fs.readFileSync('.github/workflows/ab.yml', 'utf8');
+const recipe = crypto
+  .createHash('sha256')
+  .update(fs.readFileSync('harness/build.mjs'))
+  .update(fs.readFileSync('harness/common.mjs'))
+  .update(workflow.slice(workflow.indexOf('\n  build:'), workflow.indexOf('\n  bench:')))
+  .digest('hex')
+  .slice(0, 16);
+
 const builds = [];
 for (const raw of parseList('builds', process.env.INPUT_BUILDS)) {
   const build = { name: raw.name, repo: raw.repo ?? 'rolldown/rolldown', sha: raw.sha ?? null, pr: raw.pr ?? null, patch: raw.patch ?? null };
@@ -49,7 +59,7 @@ for (const raw of parseList('builds', process.env.INPUT_BUILDS)) {
   build.ref = build.sha ?? `pull/${build.pr}/head`;
   build.sha = commit.sha;
   build.patchSha256 = build.patch ? crypto.createHash('sha256').update(fs.readFileSync(build.patch)).digest('hex') : null;
-  build.key = `${build.sha}-${build.patchSha256 ? build.patchSha256.slice(0, 16) : 'nopatch'}`;
+  build.key = `${build.sha}-${build.patchSha256 ? build.patchSha256.slice(0, 16) : 'nopatch'}-${recipe}`;
   builds.push(build);
 }
 
@@ -57,6 +67,11 @@ const variantInput = (process.env.INPUT_VARIANTS ?? '').trim();
 const variants = variantInput
   ? parseList('variants', variantInput).map((raw) => ({ name: raw.name, build: raw.build ?? raw.name, env: raw.env ?? {} }))
   : builds.map((b) => ({ name: b.name, build: b.name, env: {} }));
+// A/A control: the baseline again, from a second install of the same build. It shows any bias of
+// the setup (install, order, runner) that would look like a change.
+if ((process.env.INPUT_AA ?? 'true').trim() !== 'false') {
+  variants.splice(1, 0, { ...variants[0], name: `${variants[0].name}-aa`, aa: true });
+}
 for (const v of variants) {
   if (!NAME.test(v.name ?? '')) fail(`variant name ${JSON.stringify(v.name)} must match ${NAME}`);
   if (variants.filter((x) => x.name === v.name).length > 1) fail(`variant name ${v.name} is used twice`);
@@ -68,8 +83,17 @@ const caseInput = (process.env.INPUT_CASES ?? 'all').trim();
 const cases = caseInput === 'all' || caseInput === '' ? ALL_CASES : caseInput.split(',').map((c) => c.trim()).filter(Boolean);
 for (const c of cases) if (!ALL_CASES.includes(c)) fail(`unknown case ${c}. Known: ${ALL_CASES.join(', ')}`);
 
-const rounds = Number(process.env.INPUT_ROUNDS ?? 10);
+// "12", "balanced" or "12 balanced". Balanced rounds up to a full Williams period (the variant
+// count, twice that when it is odd), so every variant sits in every slot and follows every other
+// variant equally often.
+const roundsInput = (process.env.INPUT_ROUNDS || '10').trim().match(/^(\d+)?\s*(balanced)?$/);
+if (!roundsInput || (!roundsInput[1] && !roundsInput[2])) fail('rounds must be a number, "balanced" or "<number> balanced"');
+let rounds = Number(roundsInput[1] ?? 10);
 if (!Number.isInteger(rounds) || rounds < 1 || rounds > 100) fail('rounds must be 1 to 100');
+if (roundsInput[2]) {
+  const period = variants.length % 2 ? 2 * variants.length : variants.length;
+  rounds = Math.ceil(rounds / period) * period;
+}
 
 const os = parseList('os', process.env.INPUT_OS);
 for (const label of os) if (!/^[a-z0-9.-]+$/.test(label)) fail(`bad runner label ${label}`);
@@ -87,9 +111,9 @@ if (process.env.GITHUB_STEP_SUMMARY) {
     '|---|---|---|',
     ...builds.map((b) => `| ${b.name} | ${b.repo}@${b.sha.slice(0, 10)} (${b.ref}) | ${b.patch ?? ''} |`),
     '',
-    `Variants (the first is the baseline): ${variants.map((v) => `${v.name} = ${v.build}${Object.keys(v.env).length ? ` + ${Object.entries(v.env).map(([k, x]) => `${k}=${x}`).join(' ')}` : ''}`).join(', ')}`,
+    `Variants (the first is the baseline): ${variants.map((v) => `${v.name}${v.aa ? ' (A/A control, second install)' : ''} = ${v.build}${Object.keys(v.env).length ? ` + ${Object.entries(v.env).map(([k, x]) => `${k}=${x}`).join(' ')}` : ''}`).join(', ')}`,
     '',
-    `Cases: ${cases.length} (${cases.join(', ')}). Rounds: ${rounds}. Runners: ${os.join(', ')}.`,
+    `Cases: ${cases.length} (${cases.join(', ')}). Rounds: ${rounds}${roundsInput[2] ? ' (balanced)' : ''}. Runners: ${os.join(', ')}. Build recipe: ${recipe}.`,
     '',
   ];
   fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);

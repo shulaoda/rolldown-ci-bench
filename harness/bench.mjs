@@ -1,6 +1,6 @@
 // Installs the builds made for this runner, then runs every variant on every case, interleaved like
 // the local suite: per round and case one dropped warm-up (round 1: one per variant, and its output
-// is hashed), then every variant once, in an order that rotates every round.
+// is hashed), then every variant once, in a Williams order that changes every round.
 // Writes results/results.json after every round, and results/results.md at the end.
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -31,46 +31,66 @@ const python = isWin ? 'python' : 'python3';
 const started = Date.now();
 fs.mkdirSync(logDir, { recursive: true });
 
-// 1. Install each build: its packed package plus its own native binding.
-const installed = {};
-const builds = [];
+const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
+
+// 1. Install each build into its own directory: its packed package plus its own native binding.
+// The A/A control gets a second install of its build. Each install is checked against the sha256
+// values the build recorded, once, before the timed runs.
+const metas = {};
 for (const build of plan.builds) {
-  const artifact = path.resolve('pkgs', `pkg__${label}__${build.name}`);
-  if (!fs.existsSync(path.join(artifact, 'meta.json'))) {
-    console.log(`::warning::build ${build.name} is missing on ${label}, its variants are skipped`);
-    builds.push({ ...build, meta: null });
-    continue;
-  }
-  const dir = path.join(work, 'inst', build.name);
+  const file = path.resolve('pkgs', `pkg__${label}__${build.name}`, 'meta.json');
+  if (fs.existsSync(file)) metas[build.name] = readJson(file);
+  else console.log(`::warning::build ${build.name} is missing on ${label}, its variants are skipped`);
+}
+const builds = plan.builds.map((build) => ({ ...build, meta: metas[build.name] ?? null }));
+
+const installs = [];
+function install(dir, buildName) {
+  const artifact = path.resolve('pkgs', `pkg__${label}__${buildName}`);
+  const meta = metas[buildName];
+  const check = (file, expected) => {
+    const actual = sha256(fs.readFileSync(file));
+    if (actual !== expected) throw new Error(`${file} has sha256 ${actual}, build ${buildName} recorded ${expected}`);
+  };
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
   fs.copyFileSync(path.join(artifact, 'rolldown.tgz'), path.join(dir, 'rolldown.tgz'));
+  check(path.join(dir, 'rolldown.tgz'), meta.tarballSha256);
   writeJson(path.join(dir, 'package.json'), { private: true, dependencies: { rolldown: 'file:./rolldown.tgz' } });
   run('npm', ['install', '--no-audit', '--no-fund', '--omit=optional', '--ignore-scripts'], { cwd: dir });
   const pkgDir = path.join(dir, 'node_modules', 'rolldown');
   // The loader looks in dist/ on some platforms and in dist/shared/ on others.
   for (const sub of ['dist', path.join('dist', 'shared')]) {
-    fs.copyFileSync(path.join(artifact, 'binding.node'), path.join(pkgDir, sub, bindingFileName()));
+    const target = path.join(pkgDir, sub, bindingFileName());
+    fs.copyFileSync(path.join(artifact, 'binding.node'), target);
+    check(target, meta.bindingSha256);
   }
-  installed[build.name] = pkgDir;
-  builds.push({ ...build, meta: readJson(path.join(artifact, 'meta.json')) });
+  installs.push({ dir: path.relative(work, dir).split(path.sep).join('/'), build: buildName, bindingSha256: meta.bindingSha256 });
+  return pkgDir;
+}
+const buildDirs = {};
+for (const build of plan.builds) if (metas[build.name]) buildDirs[build.name] = install(path.join(work, 'inst', build.name), build.name);
+const pkgDirs = {}; // variant name -> the package it runs
+for (const v of plan.variants) {
+  if (metas[v.build]) pkgDirs[v.name] = v.aa ? install(path.join(work, 'inst-aa', v.name), v.build) : buildDirs[v.build];
 }
 
 const skippedVariants = [];
 const variants = plan.variants.filter((v) => {
-  if (installed[v.build]) return true;
+  if (pkgDirs[v.name]) return true;
   skippedVariants.push({ name: v.name, reason: `build ${v.build} is missing on this runner` });
   return false;
 });
 if (variants.length === 0) throw new Error('no build is installed, nothing to run');
 
 const result = {
-  version: 1,
+  version: 2,
   label,
   date: new Date().toISOString(),
   runner: { ...runnerInfo(), python: run(python, ['--version'], { capture: true, allowFail: true }) },
   benchmarks: BENCHMARKS,
   builds,
+  installs,
   variants,
   skippedVariants,
   rounds: plan.rounds,
@@ -86,8 +106,6 @@ const result = {
   elapsedSeconds: 0,
 };
 console.log(JSON.stringify(result.runner, null, 2));
-
-const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 
 // Hash of every output file, by path relative to the output directory.
 function hashDir(dir) {
@@ -111,7 +129,7 @@ function hashDir(dir) {
 }
 
 function runOnce(name, variant, round, kind) {
-  const pkgDir = installed[variant.build];
+  const pkgDir = pkgDirs[variant.name];
   const cmd = caseCommand(name, pkgDir, hookUrl);
   const output = path.join(benchDir, cmd.outDir);
   if (kind === 'hash') fs.rmSync(output, { recursive: true, force: true });
@@ -119,6 +137,7 @@ function runOnce(name, variant, round, kind) {
   const logFile = path.join(work, 'last.log');
   fs.rmSync(usageFile, { force: true });
   const fd = fs.openSync(logFile, 'w');
+  const start = Math.round((Date.now() - started) / 100) / 10; // seconds since the bench started
   const child = spawnSync(python, [rtime, usageFile, process.execPath, ...cmd.args], {
     cwd: benchDir,
     env: { ...process.env, BENCH: cmd.bench, PKG: pkgDir, ...variant.env },
@@ -130,6 +149,7 @@ function runOnce(name, variant, round, kind) {
       ? readJson(usageFile)
       : { wall: null, user: null, sys: null, rss: null, code: -1, error: String(child.error ?? `rtime exited with ${child.status}`) };
   sample.round = round;
+  sample.start = start;
   if (sample.code !== 0) {
     const kept = path.join(logDir, `${name.replace(':', '_')}.${variant.name}.r${round}.${kind}.log`);
     fs.copyFileSync(logFile, kept);
@@ -148,6 +168,15 @@ function topProcesses() {
   return text ? text.split('\n').slice(0, 6).map((line) => line.trim().replace(/\s+/, ' ').replace(/ \/.*\//, ' ')) : null;
 }
 
+// Williams order of the variants in one round: over n rounds (2n when n is odd) every variant
+// runs in every slot equally often and right after every other variant equally often.
+function order(n, round) {
+  const first = Array.from({ length: n }, (_, k) => (k % 2 ? (k + 1) / 2 : (n - k / 2) % n));
+  const r = (round - 1) % (n % 2 ? 2 * n : n);
+  const row = first.map((v) => (v + r) % n);
+  return r < n ? row : row.reverse();
+}
+
 // 2. Rounds.
 const dead = new Set(); // case and variant pairs whose first run failed
 const key = (name, v) => `${name}\0${v.name}`;
@@ -163,19 +192,20 @@ for (let round = 1; round <= plan.rounds; round++) {
   if (!isWin) result.loads.push({ round, load1: Number(os.loadavg()[0].toFixed(2)), top: topProcesses() });
   for (const name of plan.cases) {
     const c = result.cases[name];
-    const alive = variants.filter((v) => !dead.has(key(name, v)));
-    for (const v of round === 1 ? variants : alive.slice(0, 1)) {
-      const sample = runOnce(name, v, round, round === 1 ? 'hash' : 'warmup');
-      if (round === 1 && sample.code !== 0) {
+    if (round === 1) {
+      for (const v of variants) {
+        if (runOnce(name, v, round, 'hash').code === 0) continue;
         dead.add(key(name, v));
         c.failures[v.name]++;
       }
     }
+    const sequence = order(n, round).map((i) => variants[i]).filter((v) => !dead.has(key(name, v)));
+    // The warm-up runs the variant of the first slot, so it rotates with the order.
+    if (round > 1 && sequence.length) runOnce(name, sequence[0], round, 'warmup');
     const line = [];
-    for (let k = 0; k < n; k++) {
-      const v = variants[(k + round) % n];
-      if (dead.has(key(name, v))) continue;
+    for (const [slot, v] of sequence.entries()) {
       const sample = runOnce(name, v, round, 'run');
+      sample.slot = slot;
       c.samples[v.name].push(sample);
       if (sample.code !== 0) c.failures[v.name]++;
       line.push(`${v.name} ${sample.code === 0 ? Math.round(sample.wall) : 'FAILED'}`);

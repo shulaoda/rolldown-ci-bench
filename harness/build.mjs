@@ -1,6 +1,7 @@
 // Builds one rolldown version the way it ships: the release binding (the release profile as is,
 // fat LTO) and the JS glue, packed with `pnpm pack`. The workflow has checked out the commit
 // (and applied the patch) in src/. Writes out/rolldown.tgz, out/binding.node and out/meta.json.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -47,17 +48,22 @@ const tarball = fs.readdirSync(packDir).find((file) => file.endsWith('.tgz'));
 fs.renameSync(path.join(packDir, tarball), path.join(out, 'rolldown.tgz'));
 fs.rmSync(packDir, { recursive: true });
 
+const sha256 = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const meta = {
   ...build,
   version: readJson(path.join(pkg, 'package.json')).version,
   rustc: run('rustc', ['-V'], { cwd: src, capture: true }),
   cc: cargoEnv.TARGET_CC ?? 'default',
+  ccVersion: run(cargoEnv.TARGET_CC ?? 'cc', ['--version'], { capture: true, allowFail: true })?.split('\n')[0] ?? null,
+  image: process.env.ImageOS ? `${process.env.ImageOS} ${process.env.ImageVersion ?? ''}`.trim() : null,
   node: process.version,
   pnpm: pnpmVersion,
   platform: `${process.platform}-${process.arch}`,
   runner: process.env.RUNNER_LABEL ?? null,
   cargoSeconds,
   bindingBytes: fs.statSync(binding).size,
+  bindingSha256: sha256(binding),
+  tarballSha256: sha256(path.join(out, 'rolldown.tgz')),
   builtAt: new Date().toISOString(),
 };
 writeJson(path.join(out, 'meta.json'), meta);
