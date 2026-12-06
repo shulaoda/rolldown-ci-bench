@@ -132,7 +132,7 @@ function analyzeTrace(file, builds) {
     if (r.submit && r.dispatch && r.sent && r.ready) rows.push(r);
   }
   const all = rows.length;
-  rows = rows.filter((r) => r.id > all / ((builds || 0) + 1));
+  if (builds) rows = rows.filter((r) => r.id > all / (builds + 1));
   const segs = {};
   for (const [name, f] of Object.entries(TRACE_SEGMENTS)) {
     const xs = rows.map(f).filter((x) => x != null && Number.isFinite(x)).sort((a, b) => a - b);
