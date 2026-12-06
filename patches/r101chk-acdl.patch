@@ -1,0 +1,191 @@
+diff --git a/crates/rolldown_utils/src/futures.rs b/crates/rolldown_utils/src/futures.rs
+index 0b83c8a..8065b29 100644
+--- a/crates/rolldown_utils/src/futures.rs
++++ b/crates/rolldown_utils/src/futures.rs
+@@ -69,8 +69,14 @@ mod io_pool {
+   struct Worker {
+     sender: mpsc::Sender<ReadJob>,
+     visit_pending: Arc<AtomicBool>,
++    // Jobs sent to this reader and not finished. Above 0 the reader is awake, or a wake-up
++    // for it is already on its way, so one more job needs no wake-up of its own.
++    in_progress: Arc<AtomicUsize>,
+   }
+ 
++  /// An awake reader takes one more read while it has fewer jobs than this.
++  const AWAKE_READER_LIMIT: usize = 2;
++
+   // The queue can drop a visit without running it when its reader exits.
+   struct PendingVisit(Arc<AtomicBool>);
+ 
+@@ -92,6 +98,12 @@ mod io_pool {
+     }
+     // macOS XNU/APFS hits vnode and namecache lock contention past ~4 concurrent reader threads,
+     // whereas Linux VFS (lockless RCU dcache walk) scales well with available CPU parallelism.
++    // On a small machine the readers share the cores with the workers, and a warm-cache read
++    // costs CPU too, so more readers than half the cores only wait for a CPU and cost the
++    // workers a wake-up per read. Use half the cores there (at least 1).
++    if available_parallelism < 2 * MIN_SCALED_IO_SHARDS {
++      return (available_parallelism / 2).max(1);
++    }
+     if is_macos {
+       MACOS_DEFAULT_IO_SHARDS
+     } else {
+@@ -115,29 +127,65 @@ mod io_pool {
+     (0..configured_io_shards()).map(|_| OnceLock::new()).collect::<Vec<_>>().into_boxed_slice()
+   });
+ 
+-  fn worker_sender(slot: usize) -> Option<&'static mpsc::Sender<ReadJob>> {
++  fn worker(slot: usize) -> Option<&'static Worker> {
+     WORKERS[slot]
+       .get_or_init(|| {
+         let (tx, rx) = mpsc::channel::<ReadJob>();
++        let in_progress = Arc::new(AtomicUsize::new(0));
++        let finished = Arc::clone(&in_progress);
+         std::thread::Builder::new()
+           .name(format!("rolldown-io-{slot}"))
+           .spawn(move || {
+             for read in rx {
+               read();
++              finished.fetch_sub(1, Ordering::Relaxed);
+             }
+           })
+           .ok()
+-          .map(|_| Worker { sender: tx, visit_pending: Arc::default() })
++          .map(|_| Worker { sender: tx, visit_pending: Arc::default(), in_progress })
+       })
+       .as_ref()
+-      .map(|worker| &worker.sender)
+   }
+ 
++  /// Send to a reader that is already awake and has room, so the read needs no wake-up: a
++  /// trickle of reads then keeps one reader busy instead of waking a sleeping reader for each
++  /// read. When no awake reader has room, go round-robin, which wakes a sleeping one.
++  /// The counts only pick the reader; the channel itself never loses a wake-up.
++  fn pick_reader(slots: &[WorkerSlot], start: usize) -> usize {
++    (0..slots.len())
++      .map(|k| (start + k) % slots.len())
++      .find(|&i| {
++        slots[i].get().and_then(Option::as_ref).is_some_and(|worker| {
++          let jobs = worker.in_progress.load(Ordering::Relaxed);
++          jobs > 0 && jobs < AWAKE_READER_LIMIT
++        })
++      })
++      .unwrap_or(start % slots.len())
++  }
++
++  // Test hook (r101 check): ROLLDOWN_TEST_READ_DELAY_US makes each read wait that long on its
++  // reader before it runs, like a read from slow storage. Unset or 0: no change.
++  static TEST_READ_DELAY: LazyLock<Option<std::time::Duration>> = LazyLock::new(|| {
++    std::env::var("ROLLDOWN_TEST_READ_DELAY_US")
++      .ok()
++      .and_then(|v| v.parse::<u64>().ok())
++      .filter(|&us| us > 0)
++      .map(std::time::Duration::from_micros)
++  });
++
+   pub(super) fn submit(read: ReadJob) {
+-    let slots = WORKERS.len();
+-    let idx = NEXT.fetch_add(1, Ordering::Relaxed) % slots;
+-    if let Some(tx) = worker_sender(idx) {
+-      if let Err(err) = tx.send(read) {
++    let read: ReadJob = match *TEST_READ_DELAY {
++      Some(delay) => Box::new(move || {
++        std::thread::sleep(delay);
++        read();
++      }),
++      None => read,
++    };
++    let idx = pick_reader(&WORKERS, NEXT.fetch_add(1, Ordering::Relaxed));
++    if let Some(worker) = worker(idx) {
++      worker.in_progress.fetch_add(1, Ordering::Relaxed);
++      if let Err(err) = worker.sender.send(read) {
++        worker.in_progress.fetch_sub(1, Ordering::Relaxed);
+         (err.0)();
+       }
+     } else {
+@@ -163,6 +211,8 @@ mod io_pool {
+         continue;
+       }
+       let pending = PendingVisit(Arc::clone(&worker.visit_pending));
++      // The reader counts every job it finishes, visits too.
++      worker.in_progress.fetch_add(1, Ordering::Relaxed);
+       let done = done.clone();
+       let job = Box::new(move || {
+         if Instant::now() >= deadline {
+@@ -174,6 +224,8 @@ mod io_pool {
+       });
+       if worker.sender.send(job).is_ok() {
+         sent += 1;
++      } else {
++        worker.in_progress.fetch_sub(1, Ordering::Relaxed);
+       }
+     }
+     drop(done);
+@@ -197,11 +249,11 @@ mod io_pool {
+       time::{Duration, Instant},
+     };
+ 
+-    use super::{Worker, WorkerSlot, resolve_io_shards, visit_workers};
++    use super::{Worker, WorkerSlot, pick_reader, resolve_io_shards, visit_workers};
+ 
+     fn reader() -> (WorkerSlot, mpsc::Receiver<super::ReadJob>) {
+       let (sender, jobs) = mpsc::channel();
+-      (WorkerSlot::from(Some(Worker { sender, visit_pending: Arc::default() })), jobs)
++      (WorkerSlot::from(Some(Worker { sender, visit_pending: Arc::default(), in_progress: Arc::default() })), jobs)
+     }
+ 
+     #[test]
+@@ -252,21 +304,51 @@ mod io_pool {
+       assert!(visit_workers(&workers, visit, Instant::now() + Duration::from_secs(5)));
+     }
+ 
++    #[test]
++    fn picks_an_awake_reader_with_room_before_round_robin() {
++      let (a, _a_jobs) = reader();
++      let (b, _b_jobs) = reader();
++      let (c, _c_jobs) = reader();
++      let slots = [a, b, c, WorkerSlot::new()];
++      let jobs = |i: usize| &slots[i].get().unwrap().as_ref().unwrap().in_progress;
++      // All asleep: round-robin.
++      assert_eq!(pick_reader(&slots, 5), 1);
++      // Reader 2 is awake with room: it is picked whatever the start.
++      jobs(2).store(1, Ordering::Relaxed);
++      assert_eq!(pick_reader(&slots, 0), 2);
++      assert_eq!(pick_reader(&slots, 3), 2);
++      // Full: back to round-robin.
++      jobs(2).store(2, Ordering::Relaxed);
++      assert_eq!(pick_reader(&slots, 0), 0);
++      assert_eq!(pick_reader(&slots, 7), 3);
++    }
++
+     #[test]
+     fn macos_defaults_to_four_shards() {
+       assert_eq!(resolve_io_shards(None, 14, true), 4);
+       assert_eq!(resolve_io_shards(None, 36, true), 4);
+-      assert_eq!(resolve_io_shards(None, 2, true), 4);
++      assert_eq!(resolve_io_shards(None, 8, true), 4);
+     }
+ 
+     #[test]
+     fn non_macos_scales_with_available_parallelism() {
+-      assert_eq!(resolve_io_shards(None, 2, false), 4);
++      assert_eq!(resolve_io_shards(None, 8, false), 8);
+       assert_eq!(resolve_io_shards(None, 8, false), 8);
+       assert_eq!(resolve_io_shards(None, 16, false), 16);
+       assert_eq!(resolve_io_shards(None, 64, false), 32);
+     }
+ 
++    #[test]
++    fn small_machines_use_half_the_cores() {
++      for is_macos in [true, false] {
++        assert_eq!(resolve_io_shards(None, 1, is_macos), 1);
++        assert_eq!(resolve_io_shards(None, 2, is_macos), 1);
++        assert_eq!(resolve_io_shards(None, 3, is_macos), 1);
++        assert_eq!(resolve_io_shards(None, 4, is_macos), 2);
++        assert_eq!(resolve_io_shards(None, 7, is_macos), 3);
++      }
++    }
++
+     #[test]
+     fn respects_env_override() {
+       assert_eq!(resolve_io_shards(Some("12"), 36, true), 12);
