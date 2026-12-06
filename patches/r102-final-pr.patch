@@ -1066,31 +1066,43 @@ index 0b83c8aa01..2edb934685 100644
  #[cfg(not(target_family = "wasm"))]
  pub async fn read_on_io_pool<F, R>(f: F) -> R
 diff --git a/docs/guide/wasi.md b/docs/guide/wasi.md
-index c767714e22..f3028ee017 100644
+index c767714e22..2d81a72dba 100644
 --- a/docs/guide/wasi.md
 +++ b/docs/guide/wasi.md
-@@ -46,14 +46,15 @@ The binding reads these once, when it loads. Later changes have no effect.
+@@ -46,18 +46,19 @@ The binding reads these once, when it loads. Later changes have no effect.
    memory.
  - `TOKIO_WORKER_THREADS` (native only): used when `ROLLDOWN_WORKER_THREADS` is
    unset, `0` or not a positive integer.
 -- `ROLLDOWN_MAX_BLOCKING_THREADS` (native only): how many threads read source
 -  files. The default is 4 on macOS and the CPU count, from 4 to 32, elsewhere.
 -  On macOS it also sets the async lanes: twice this number.
+-
+-| Setting                    | Value                                                                                |
+-| -------------------------- | ------------------------------------------------------------------------------------ |
+-| Native default workers     | One per available CPU (affinity, cgroup quota)                                       |
+-| Native async lanes         | 8 on macOS (twice the reader threads) when there are more workers, else every worker |
+-| Threaded WASI workers      | 2 by default; `ROLLDOWN_WORKER_THREADS` is clamped to 2 to 4                         |
+-| `MultiThread`              | At least 2 workers; blocking tasks are limited to one less than the async lanes      |
+-| `CurrentThread`            | 1 worker and 1 blocking task                                                         |
+-| `ROLLDOWN_*` thread counts | `0` or a non-number keeps the default; worker counts are capped at 256               |
 +- `ROLLDOWN_MAX_BLOCKING_THREADS` (native only): the most threads that read
 +  source files. The pool starts with up to `min(4, CPUs / 2)` and adds threads
 +  only when reads are slow, up to this number (default: the CPU count, from 4
 +  to 32).
++
++| Setting                    | Value                                                                           |
++| -------------------------- | ------------------------------------------------------------------------------- |
++| Native default workers     | One per available CPU (affinity, cgroup quota)                                  |
++| Native async lanes         | 8 on macOS when there are more workers, else every worker                       |
++| Threaded WASI workers      | 2 by default; `ROLLDOWN_WORKER_THREADS` is clamped to 2 to 4                    |
++| `MultiThread`              | At least 2 workers; blocking tasks are limited to one less than the async lanes |
++| `CurrentThread`            | 1 worker and 1 blocking task                                                    |
++| `ROLLDOWN_*` thread counts | `0` or a non-number keeps the default; worker counts are capped at 256          |
  
- | Setting                    | Value                                                                                |
- | -------------------------- | ------------------------------------------------------------------------------------ |
- | Native default workers     | One per available CPU (affinity, cgroup quota)                                       |
--| Native async lanes         | 8 on macOS (twice the reader threads) when there are more workers, else every worker |
-+| Native async lanes         | 8 on macOS when there are more workers, else every worker                            |
- | Threaded WASI workers      | 2 by default; `ROLLDOWN_WORKER_THREADS` is clamped to 2 to 4                         |
- | `MultiThread`              | At least 2 workers; blocking tasks are limited to one less than the async lanes      |
- | `CurrentThread`            | 1 worker and 1 blocking task                                                         |
+ ## Support matrix
+ 
 diff --git a/internal-docs/async-runtime/design.md b/internal-docs/async-runtime/design.md
-index 915af51b97..bbf81ee65b 100644
+index 915af51b97..738008c98f 100644
 --- a/internal-docs/async-runtime/design.md
 +++ b/internal-docs/async-runtime/design.md
 @@ -61,7 +61,7 @@ The machinery: [implementation.md](./implementation.md).
@@ -1112,15 +1124,25 @@ index 915af51b97..bbf81ee65b 100644
     loads, so the threaded WASI loader can size its Worker pool from the same
     snapshot. There is no JS configuration API.
  
-@@ -193,7 +192,7 @@ How the design answers each pressure:
+@@ -191,12 +190,12 @@ cross-origin isolation have none, so the one binary would fail with
  
- | Pressure                                             | Answer                                                                                                                                               |
- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+ How the design answers each pressure:
+ 
+-| Pressure                                             | Answer                                                                                                                                               |
+-| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 -| Filesystem reads block                               | Source reads go to a few native reader threads (`read_on_io_pool`: 4 on macOS, `available_parallelism().clamp(4, 32)` elsewhere); wasm reads inline. |
-+| Filesystem reads block                               | Source reads go to a small native reader pool that grows when reads are slow (`read_on_io_pool`); wasm reads inline.                                 |
- | CPU-heavy module tasks run inside async tasks        | Futures are polled on the Rayon workers that run `par_iter`.                                                                                         |
- | Many rolldown processes on one host oversubscribe it | Async, CPU and blocking work share one pool whose size `ROLLDOWN_WORKER_THREADS` sets; blocking work takes existing lanes, not new threads.          |
- | A browser main thread cannot park                    | Threadless wasm runs CurrentThread on host-driven turns and never parks; deferred drops run inline on wasm.                                          |
+-| CPU-heavy module tasks run inside async tasks        | Futures are polled on the Rayon workers that run `par_iter`.                                                                                         |
+-| Many rolldown processes on one host oversubscribe it | Async, CPU and blocking work share one pool whose size `ROLLDOWN_WORKER_THREADS` sets; blocking work takes existing lanes, not new threads.          |
+-| A browser main thread cannot park                    | Threadless wasm runs CurrentThread on host-driven turns and never parks; deferred drops run inline on wasm.                                          |
++| Pressure                                             | Answer                                                                                                                                      |
++| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
++| Filesystem reads block                               | Source reads go to a small native reader pool that grows when reads are slow (`read_on_io_pool`); wasm reads inline.                        |
++| CPU-heavy module tasks run inside async tasks        | Futures are polled on the Rayon workers that run `par_iter`.                                                                                |
++| Many rolldown processes on one host oversubscribe it | Async, CPU and blocking work share one pool whose size `ROLLDOWN_WORKER_THREADS` sets; blocking work takes existing lanes, not new threads. |
++| A browser main thread cannot park                    | Threadless wasm runs CurrentThread on host-driven turns and never parks; deferred drops run inline on wasm.                                 |
+ 
+ **A dedicated read pool, kept from main.** Reads first ran on the blocking
+ lane, to avoid a second pool. The readers wait in `open` and `read`, not on the
 @@ -294,9 +293,8 @@ are not bare-metal Linux evidence; bare-metal Linux is unmeasured.
    react-dashboard -13%, three -6% against main. On the M4 Pro 7 lanes is best
    and 8 is within noise. On the Linux VM any cap was slower (8 lanes +10 to
@@ -1158,10 +1180,10 @@ index 8b0a7bc107..7fade4d0c4 100644
  
  - `resolved_runtime_config()` is a `OnceLock` forced by `lib.rs` `init()`, so
 diff --git a/internal-docs/fs-and-io-scaling/design.md b/internal-docs/fs-and-io-scaling/design.md
-index da65e2c952..7c2c3049cb 100644
+index da65e2c952..49b9afd9bc 100644
 --- a/internal-docs/fs-and-io-scaling/design.md
 +++ b/internal-docs/fs-and-io-scaling/design.md
-@@ -2,16 +2,28 @@
+@@ -2,16 +2,27 @@
  
  ## Summary
  
@@ -1188,10 +1210,17 @@ index da65e2c952..7c2c3049cb 100644
 +- **A fixed smaller reader count on small machines.** Faster by about 1% with a warm cache, 55 to 60% slower with slow reads.
 +- **Grow on one read over 1 ms.** It fired in about one warm macOS build in five and in every warm Windows build. It found 0.5 ms storage only because loaded reads then pass 1 ms.
 +- **One `Mutex` around the queue.** Every submit and every take locked it. That cost 0.5 to 0.8% on a 14-core M4 Pro, where std's mutex is pthread based; `parking_lot` did not help, parking readers with `thread::park` helped a little, and the lock-free queue removed the cost.
-+
  - **Whole-directory `read_dir` snapshot caching (`ShardedDirCache` in `OsFileSystem`):**
    - Treating a miss in a cached `read_dir` listing as proof of `NotFound` broke two real behaviors: files written via `node:fs` mid-scan inside a `transform` hook became invisible (`UNRESOLVED_IMPORT`), and non-ASCII filenames that case-fold to ASCII on macOS APFS (such as `K.js` `U+212A` imported as `./K.js`) were rejected.
    - Falling back to the OS on misses paid a double syscall tax (`read_dir` + `lstat`), making builds 17–32 ms slower than plain `FileSystemOs`.
+@@ -23,6 +34,7 @@ Because several constants and fast paths above interact directly with OS kernels
+ 
+ - **Windows (`NTFS`) concurrency sweeps:** Verify whether Windows NTFS filter-driver workloads prefer scaling up to `available_parallelism().clamp(4, 32)` or a tighter upper bound (`ci: windows`).
+ - **Cold and remote storage.** Measure time to first parsed module and overall throughput on cloud block storage, VirtioFS and WSL2.
++- **Readers that wait for a core look like slow storage.** With Tokio plus the global Rayon pool (28 threads on a 14-core M4 Pro), the Vite react-dashboard build grew to 14 readers in most builds (+4.5% wall, +28% CPU). A longer streak or a 500 us threshold did not stop it. Ideas: grow more slowly, cap growth on macOS, or a higher QoS for readers on macOS.
+ 
+ ## Related
+ 
 diff --git a/internal-docs/fs-and-io-scaling/implementation.md b/internal-docs/fs-and-io-scaling/implementation.md
 index dbee4ad3a9..46ab76cb07 100644
 --- a/internal-docs/fs-and-io-scaling/implementation.md

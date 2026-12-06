@@ -935,10 +935,10 @@ index a591bd09ad..96f1fa07b9 100644
  #[cfg(not(target_family = "wasm"))]
  pub async fn read_on_io_pool<F, R>(f: F) -> R
 diff --git a/internal-docs/fs-and-io-scaling/design.md b/internal-docs/fs-and-io-scaling/design.md
-index 0c0256cb18..7c2c3049cb 100644
+index 0c0256cb18..49b9afd9bc 100644
 --- a/internal-docs/fs-and-io-scaling/design.md
 +++ b/internal-docs/fs-and-io-scaling/design.md
-@@ -2,16 +2,28 @@
+@@ -2,16 +2,27 @@
  
  ## Summary
  
@@ -965,10 +965,17 @@ index 0c0256cb18..7c2c3049cb 100644
 +- **A fixed smaller reader count on small machines.** Faster by about 1% with a warm cache, 55 to 60% slower with slow reads.
 +- **Grow on one read over 1 ms.** It fired in about one warm macOS build in five and in every warm Windows build. It found 0.5 ms storage only because loaded reads then pass 1 ms.
 +- **One `Mutex` around the queue.** Every submit and every take locked it. That cost 0.5 to 0.8% on a 14-core M4 Pro, where std's mutex is pthread based; `parking_lot` did not help, parking readers with `thread::park` helped a little, and the lock-free queue removed the cost.
-+
  - **Whole-directory `read_dir` snapshot caching (`ShardedDirCache` in `OsFileSystem`):**
    - Treating a miss in a cached `read_dir` listing as proof of `NotFound` broke two real behaviors: files written via `node:fs` mid-scan inside a `transform` hook became invisible (`UNRESOLVED_IMPORT`), and non-ASCII filenames that case-fold to ASCII on macOS APFS (such as `K.js` `U+212A` imported as `./K.js`) were rejected.
    - Falling back to the OS on misses paid a double syscall tax (`read_dir` + `lstat`), making builds 17–32 ms slower than plain `FileSystemOs`.
+@@ -23,6 +34,7 @@ Because several constants and fast paths above interact directly with OS kernels
+ 
+ - **Windows (`NTFS`) concurrency sweeps:** Verify whether Windows NTFS filter-driver workloads prefer scaling up to `available_parallelism().clamp(4, 32)` or a tighter upper bound (`ci: windows`).
+ - **Cold and remote storage.** Measure time to first parsed module and overall throughput on cloud block storage, VirtioFS and WSL2.
++- **Readers that wait for a core look like slow storage.** With Tokio plus the global Rayon pool (28 threads on a 14-core M4 Pro), the Vite react-dashboard build grew to 14 readers in most builds (+4.5% wall, +28% CPU). A longer streak or a 500 us threshold did not stop it. Ideas: grow more slowly, cap growth on macOS, or a higher QoS for readers on macOS.
+ 
+ ## Related
+ 
 diff --git a/internal-docs/fs-and-io-scaling/implementation.md b/internal-docs/fs-and-io-scaling/implementation.md
 index dbee4ad3a9..46ab76cb07 100644
 --- a/internal-docs/fs-and-io-scaling/implementation.md
