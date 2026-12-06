@@ -48,3 +48,14 @@ All of them write minified output with source maps.
 - **Runner.** CPU model, vCPU count, memory, OS and image version are saved with the results.
 
 Hosted runners are shared VMs, so their noise is larger than on an idle machine. Before you trust a change of a few percent, run an A/A check: the same build as two variants.
+
+Noise seen on 2026-12-06 (spread of one variant over 10 rounds, as a coefficient of variation):
+
+| runner | hardware | noise |
+|---|---|---|
+| ubuntu-24.04 | 4 vCPU, Intel Xeon 6975P-C or AMD EPYC 9V45 (changes between runs) | 1 to 4% |
+| ubuntu-24.04-arm | 4 vCPU, Neoverse-N2 | 0.5 to 5% |
+| windows-2025 | 4 vCPU (2 cores), AMD EPYC 9V74 | 2 to 11% |
+| macos-15 | 3 vCPU, Apple M1 (Virtual), 7 GiB | 9 to 26% with Spotlight off (20 to 41% with it on) |
+
+So the macOS runner cannot show a change under about 15%. The bench turns Spotlight indexing off there and records the busiest processes at the start of each round (`loads` in `results.json`): other system jobs on the VM (for example `provjobd`, `trustd`, `spindump`) take whole cores at random times. The runner hardware can change between runs, so compare variants only inside one run.
