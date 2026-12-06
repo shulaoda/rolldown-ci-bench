@@ -1,0 +1,838 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 843913b4dd..0f09ccc1d1 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3376,6 +3376,7 @@ dependencies = [
+  "oxc",
+  "oxc_index",
+  "oxc_str",
++ "parking_lot 0.13.0",
+  "rayon",
+  "regex",
+  "regress",
+diff --git a/crates/rolldown_binding/src/lib.rs b/crates/rolldown_binding/src/lib.rs
+index 33c0cdcffc..2033b5a0b0 100644
+--- a/crates/rolldown_binding/src/lib.rs
++++ b/crates/rolldown_binding/src/lib.rs
+@@ -113,6 +113,7 @@ fn init() {
+     let mut builder = tokio::runtime::Builder::new_multi_thread();
+     let reclaim_memory = crate::memory_reclaim::configure();
+ 
++    rolldown_utils::futures::set_io_reader_exit_hook(crate::memory_reclaim::collect_exiting_thread);
+     let rt = builder
+       .max_blocking_threads(max_blocking_threads)
+       .worker_threads(runtime::worker_threads())
+diff --git a/crates/rolldown_binding/src/memory_reclaim.rs b/crates/rolldown_binding/src/memory_reclaim.rs
+index 5ccccd41a1..618999eaa7 100644
+--- a/crates/rolldown_binding/src/memory_reclaim.rs
++++ b/crates/rolldown_binding/src/memory_reclaim.rs
+@@ -205,7 +205,7 @@ mod imp {
+   }
+ 
+   fn reclaim(reclaimer: &Reclaimer) -> bool {
+-    // Tokio blocking threads exit when idle. The native file readers persist between builds.
++    // Tokio blocking threads exit when idle. Native file readers live until they idle out.
+     let workers_reached = reclaim_tokio_workers(&reclaimer.tokio, THREAD_DEADLINE);
+     rayon::broadcast(|_| release_thread_pages());
+     let readers_reached = rolldown_utils::futures::visit_io_workers(
+@@ -232,7 +232,7 @@ mod imp {
+     unsafe { mi_theap_quiescent_abandon(mi_theap_get_default()) };
+   }
+ 
+-  /// Runs on a Tokio thread right before it exits.
++  /// Runs on a Tokio thread or a native file reader right before it exits.
+   pub fn collect_exiting_thread() {
+     // SAFETY: called on the owner thread, outside any other mimalloc call.
+     unsafe { mi_collect(false) };
+diff --git a/crates/rolldown_utils/Cargo.toml b/crates/rolldown_utils/Cargo.toml
+index dd5af47497..ed8478f14b 100644
+--- a/crates/rolldown_utils/Cargo.toml
++++ b/crates/rolldown_utils/Cargo.toml
+@@ -55,6 +55,7 @@ uuid = { workspace = true, features = ["v4"] }
+ xxhash-rust = { workspace = true, features = ["xxh3"] }
+ 
+ [target.'cfg(not(target_family = "wasm"))'.dependencies]
++parking_lot = { workspace = true }
+ rayon = { workspace = true }
+ tokio = { workspace = true, features = ["rt-multi-thread"] }
+ 
+diff --git a/crates/rolldown_utils/src/futures.rs b/crates/rolldown_utils/src/futures.rs
+index a591bd09ad..03952d6a1a 100644
+--- a/crates/rolldown_utils/src/futures.rs
++++ b/crates/rolldown_utils/src/futures.rs
+@@ -99,135 +99,342 @@ pub const fn can_spawn_os_threads() -> bool {
+ #[cfg(not(target_family = "wasm"))]
+ mod io_pool {
+   use std::{
++    collections::VecDeque,
+     num::NonZeroUsize,
+-    sync::{
+-      Arc, LazyLock, OnceLock,
+-      atomic::{AtomicBool, AtomicUsize, Ordering},
+-      mpsc,
+-    },
+-    time::Instant,
++    panic::{AssertUnwindSafe, catch_unwind},
++    sync::{Arc, LazyLock, OnceLock, mpsc},
++    thread,
++    time::{Duration, Instant},
+   };
+ 
+-  const MACOS_DEFAULT_IO_SHARDS: usize = 4;
+-  const MIN_SCALED_IO_SHARDS: usize = 4;
+-  const MAX_SCALED_IO_SHARDS: usize = 32;
+-
+-  type ReadJob = Box<dyn FnOnce() + Send>;
+-  type WorkerSlot = OnceLock<Option<Worker>>;
++  // std's Mutex and Condvar are pthread based on macOS, where the mutex is fair and convoys.
++  use parking_lot::{Condvar, Mutex, MutexGuard};
++
++  pub(super) type ReadJob = Box<dyn FnOnce() + Send>;
++
++  const MAX_START_READERS: usize = 4;
++  const MIN_MAX_READERS: usize = 4;
++  const MAX_MAX_READERS: usize = 32;
++  // A read from a warm page cache takes 20 to 130 us. One slow read can be a stall (a kernel lock,
++  // preemption), so a reader asks for more readers only after `SLOW_STREAK` slow reads in a row.
++  const SLOW_READ: Duration = Duration::from_micros(250);
++  const SLOW_STREAK: u32 = 3;
++  // Every reader busy this long with nothing taken: the reads may never return.
++  const STUCK_READ: Duration = Duration::from_millis(10);
++  const IDLE_EXIT: Duration = Duration::from_secs(10);
++
++  static POOL: LazyLock<Arc<Pool>> = LazyLock::new(|| {
++    let env_max = std::env::var("ROLLDOWN_MAX_BLOCKING_THREADS").ok();
++    let cores = thread::available_parallelism().map_or(MIN_MAX_READERS, NonZeroUsize::get);
++    let (start, max) = reader_limits(env_max.as_deref(), cores);
++    let limits = Limits {
++      start,
++      max,
++      slow: SLOW_READ,
++      streak: SLOW_STREAK,
++      stuck: STUCK_READ,
++      idle: IDLE_EXIT,
++    };
++    Arc::new(Pool::new(limits, run_exit_hook))
++  });
++  static EXIT_HOOK: OnceLock<fn()> = OnceLock::new();
++
++  /// `(start, max)`: up to `min(4, cores / 2)` readers, and slow reads add more up to
++  /// `clamp(cores, 4, 32)` or `ROLLDOWN_MAX_BLOCKING_THREADS`.
++  fn reader_limits(env_max: Option<&str>, cores: usize) -> (usize, usize) {
++    let max = env_max
++      .and_then(|v| v.parse::<NonZeroUsize>().ok())
++      .map_or_else(|| cores.clamp(MIN_MAX_READERS, MAX_MAX_READERS), NonZeroUsize::get);
++    ((cores / 2).clamp(1, MAX_START_READERS).min(max), max)
++  }
+ 
+-  struct Worker {
+-    sender: mpsc::Sender<ReadJob>,
+-    visit_pending: Arc<AtomicBool>,
++  pub(super) fn submit(read: ReadJob) {
++    POOL.submit(read);
+   }
+ 
+-  // The queue can drop a visit without running it when its reader exits.
+-  struct PendingVisit(Arc<AtomicBool>);
++  /// Runs on a native reader right before it exits after `IDLE_EXIT` without work.
++  pub fn set_io_reader_exit_hook(hook: fn()) {
++    let _ = EXIT_HOOK.set(hook);
++  }
+ 
+-  impl Drop for PendingVisit {
+-    fn drop(&mut self) {
+-      self.0.store(false, Ordering::Release);
++  fn run_exit_hook() {
++    if let Some(hook) = EXIT_HOOK.get() {
++      hook();
+     }
+   }
+ 
+-  pub(super) fn resolve_io_shards(
+-    env_override: Option<&str>,
+-    available_parallelism: usize,
+-    is_macos: bool,
+-  ) -> usize {
+-    if let Some(parsed) =
+-      env_override.and_then(|v| v.parse::<NonZeroUsize>().ok()).map(NonZeroUsize::get)
+-    {
+-      return parsed;
+-    }
+-    // macOS XNU/APFS hits vnode and namecache lock contention past ~4 concurrent reader threads,
+-    // whereas Linux VFS (lockless RCU dcache walk) scales well with available CPU parallelism.
+-    if is_macos {
+-      MACOS_DEFAULT_IO_SHARDS
+-    } else {
+-      available_parallelism.clamp(MIN_SCALED_IO_SHARDS, MAX_SCALED_IO_SHARDS)
+-    }
++  /// Run on each live reader and wait for completion until a shared deadline.
++  /// Returns false if a reader missed this round. A busy reader keeps at most one pending visit.
++  /// See internal-docs/memory-reclaim/implementation.md.
++  pub fn visit_io_workers(visit: fn(), deadline: Instant) -> bool {
++    LazyLock::get(&POOL).is_none_or(|pool| pool.visit(visit, deadline))
+   }
+ 
+-  fn configured_io_shards() -> usize {
+-    let env_val = std::env::var("ROLLDOWN_MAX_BLOCKING_THREADS").ok();
+-    let available =
+-      std::thread::available_parallelism().map_or(MIN_SCALED_IO_SHARDS, NonZeroUsize::get);
+-    resolve_io_shards(env_val.as_deref(), available, cfg!(target_os = "macos"))
++  #[derive(Clone, Copy)]
++  struct Limits {
++    start: usize,
++    max: usize,
++    slow: Duration,
++    streak: u32,
++    stuck: Duration,
++    idle: Duration,
+   }
+ 
+-  static NEXT: AtomicUsize = AtomicUsize::new(0);
+-  static WORKERS: LazyLock<Box<[WorkerSlot]>> = LazyLock::new(|| {
+-    (0..configured_io_shards()).map(|_| OnceLock::new()).collect::<Vec<_>>().into_boxed_slice()
+-  });
++  // One queue for every reader, so a stuck read holds back only its own reader.
++  // See internal-docs/fs-and-io-scaling/implementation.md.
++  struct Pool {
++    limits: Limits,
++    on_exit: fn(),
++    state: Mutex<State>,
++  }
+ 
+-  fn worker_sender(slot: usize) -> Option<&'static mpsc::Sender<ReadJob>> {
+-    WORKERS[slot]
+-      .get_or_init(|| {
+-        let (tx, rx) = mpsc::channel::<ReadJob>();
+-        std::thread::Builder::new()
+-          .name(format!("rolldown-io-{slot}"))
+-          .spawn(move || {
+-            for read in rx {
+-              read();
+-            }
+-          })
+-          .ok()
+-          .map(|_| Worker { sender: tx, visit_pending: Arc::default() })
+-      })
+-      .as_ref()
+-      .map(|worker| &worker.sender)
++  struct State {
++    jobs: VecDeque<ReadJob>,
++    readers: Vec<Reader>,
++    /// Sleeping readers; the last one ran most recently.
++    idle: Vec<u64>,
++    /// Readers woken or started that have not looked at `jobs` yet.
++    searching: usize,
++    limit: usize,
++    last_take: Instant,
++    next_id: u64,
+   }
+ 
+-  pub(super) fn submit(read: ReadJob) {
+-    let slots = WORKERS.len();
+-    let idx = NEXT.fetch_add(1, Ordering::Relaxed) % slots;
+-    if let Some(tx) = worker_sender(idx) {
+-      if let Err(err) = tx.send(read) {
+-        (err.0)();
++  struct Reader {
++    id: u64,
++    wake: Arc<Condvar>,
++    notified: bool,
++    visit: Option<Visit>,
++  }
++
++  struct Visit {
++    run: fn(),
++    deadline: Instant,
++    done: mpsc::SyncSender<()>,
++  }
++
++  impl Visit {
++    fn serve(self) {
++      if Instant::now() < self.deadline && catch_unwind(self.run).is_ok() {
++        let _ = self.done.try_send(());
+       }
+-    } else {
+-      read();
+     }
+   }
+ 
+-  /// Run on each existing reader and wait for completion until a shared deadline.
+-  /// Returns false if a reader missed this round. A blocked reader keeps at most one queued visit.
+-  /// See internal-docs/memory-reclaim/implementation.md.
+-  pub fn visit_io_workers(visit: fn(), deadline: Instant) -> bool {
+-    LazyLock::get(&WORKERS).is_none_or(|slots| visit_workers(slots, visit, deadline))
++  enum Wake {
++    Notify(Arc<Condvar>),
++    Spawn(u64, Arc<Condvar>),
+   }
+ 
+-  fn visit_workers(slots: &[WorkerSlot], visit: fn(), deadline: Instant) -> bool {
+-    // Reserve one acknowledgment per slot on the caller before readers release their pages.
+-    let (done, completed) = mpsc::sync_channel(slots.len().max(1));
+-    let mut sent = 0;
+-    let mut all_reached = true;
+-    for worker in slots.iter().filter_map(|slot| slot.get()?.as_ref()) {
+-      if worker.visit_pending.swap(true, Ordering::AcqRel) {
+-        all_reached = false;
+-        continue;
++  impl State {
++    fn reader(&mut self, id: u64) -> &mut Reader {
++      self.readers.iter_mut().find(|reader| reader.id == id).expect("a live reader is registered")
++    }
++  }
++
++  impl Pool {
++    fn new(limits: Limits, on_exit: fn()) -> Self {
++      let state = State {
++        jobs: VecDeque::new(),
++        readers: Vec::new(),
++        idle: Vec::new(),
++        searching: 0,
++        limit: limits.start,
++        last_take: Instant::now(),
++        next_id: 0,
++      };
++      Self { limits, on_exit, state: Mutex::new(state) }
++    }
++
++    fn lock(&self) -> MutexGuard<'_, State> {
++      self.state.lock()
++    }
++
++    /// With jobs queued: wake a sleeping reader or start one, unless a reader is already
++    /// looking for work. That reader wakes the next one if it leaves jobs behind.
++    fn wake_one(&self, state: &mut State) -> Option<Wake> {
++      if state.searching > 0 {
++        return None;
+       }
+-      let pending = PendingVisit(Arc::clone(&worker.visit_pending));
+-      let done = done.clone();
+-      let job = Box::new(move || {
+-        if Instant::now() >= deadline {
+-          return;
++      let wake = if let Some(id) = state.idle.pop() {
++        let reader = state.reader(id);
++        reader.notified = true;
++        Wake::Notify(Arc::clone(&reader.wake))
++      } else if state.readers.len() < state.limit {
++        let id = state.next_id;
++        state.next_id += 1;
++        let wake = Arc::new(Condvar::new());
++        state.readers.push(Reader { id, wake: Arc::clone(&wake), notified: false, visit: None });
++        Wake::Spawn(id, wake)
++      } else {
++        return None;
++      };
++      state.searching += 1;
++      Some(wake)
++    }
++
++    /// Notifies or starts the reader that `wake_one` chose, outside the lock.
++    /// False when no reader is left to take the jobs.
++    fn finish(self: &Arc<Self>, wake: Option<Wake>) -> bool {
++      match wake {
++        None => true,
++        Some(Wake::Notify(wake)) => {
++          wake.notify_one();
++          true
++        }
++        Some(Wake::Spawn(id, wake)) => {
++          let pool = Arc::clone(self);
++          let started = thread::Builder::new()
++            .name(format!("rolldown-io-{id}"))
++            .spawn(move || pool.run_reader(id, &wake))
++            .is_ok();
++          if started {
++            return true;
++          }
++          let mut state = self.lock();
++          state.readers.retain(|reader| reader.id != id);
++          state.searching -= 1;
++          if state.readers.is_empty() {
++            return false;
++          }
++          // Start no more readers until a slow read asks for one.
++          state.limit = state.readers.len();
++          let wake = if state.jobs.is_empty() { None } else { self.wake_one(&mut state) };
++          drop(state);
++          self.finish(wake)
++        }
++      }
++    }
++
++    fn submit(self: &Arc<Self>, read: ReadJob) {
++      let mut state = self.lock();
++      state.jobs.push_back(read);
++      let mut wake = self.wake_one(&mut state);
++      // Every reader is busy and none took a job for `stuck`: they may all be stuck.
++      if wake.is_none()
++        && state.searching == 0
++        && state.limit < self.limits.max
++        && state.last_take.elapsed() > self.limits.stuck
++      {
++        state.limit += 1;
++        wake = self.wake_one(&mut state);
++      }
++      drop(state);
++      if !self.finish(wake) {
++        let jobs = std::mem::take(&mut self.lock().jobs);
++        jobs.into_iter().for_each(|read| read());
++      }
++    }
++
++    fn run_reader(self: Arc<Self>, id: u64, wake: &Condvar) {
++      let mut state = self.lock();
++      // `wake_one` counted this reader as searching when it started it.
++      let mut searching = true;
++      let mut slow_reads = 0;
++      loop {
++        if let Some(visit) = state.reader(id).visit.take() {
++          drop(state);
++          visit.serve();
++          state = self.lock();
++          continue;
++        }
++        if std::mem::take(&mut searching) {
++          state.searching -= 1;
++        }
++        let next_read = state.jobs.pop_front();
++        let Some(read) = next_read else {
++          let Some(woken) = self.sleep(state, id, wake) else { return };
++          state = woken;
++          searching = true;
++          continue;
++        };
++        let next = if state.jobs.is_empty() { None } else { self.wake_one(&mut state) };
++        let start = Instant::now();
++        state.last_take = start;
++        drop(state);
++        self.finish(next);
++        // A panicking read drops its result sender, which fails the waiting task.
++        let _ = catch_unwind(AssertUnwindSafe(read));
++        slow_reads = if start.elapsed() > self.limits.slow { slow_reads + 1 } else { 0 };
++        state = self.lock();
++        if slow_reads >= self.limits.streak
++          && !state.jobs.is_empty()
++          && state.idle.is_empty()
++          && state.limit < self.limits.max
++        {
++          state.limit += 1;
++          let grow = self.wake_one(&mut state);
++          drop(state);
++          self.finish(grow);
++          state = self.lock();
+         }
+-        visit();
+-        drop(pending);
+-        let _ = done.send(());
+-      });
+-      if worker.sender.send(job).is_ok() {
+-        sent += 1;
+       }
+     }
+-    drop(done);
+-    for _ in 0..sent {
+-      if completed.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {
+-        return false;
++
++    /// Waits as an idle reader. `None` when it waited `limits.idle` for nothing and exited.
++    fn sleep<'a>(
++      &'a self,
++      mut state: MutexGuard<'a, State>,
++      id: u64,
++      wake: &Condvar,
++    ) -> Option<MutexGuard<'a, State>> {
++      state.idle.push(id);
++      let deadline = Instant::now() + self.limits.idle;
++      loop {
++        if let Some(visit) = state.reader(id).visit.take() {
++          drop(state);
++          visit.serve();
++          state = self.lock();
++          continue;
++        }
++        // The waker took this reader off `idle` and counted it as searching.
++        if std::mem::take(&mut state.reader(id).notified) {
++          return Some(state);
++        }
++        let left = deadline.saturating_duration_since(Instant::now());
++        if left.is_zero() {
++          break;
++        }
++        wake.wait_for(&mut state, left);
+       }
++      state.idle.retain(|&idle| idle != id);
++      state.readers.retain(|reader| reader.id != id);
++      state.limit = if state.readers.is_empty() {
++        self.limits.start
++      } else {
++        state.limit.saturating_sub(1).max(self.limits.start)
++      };
++      drop(state);
++      let _ = catch_unwind(self.on_exit);
++      None
++    }
++
++    fn visit(&self, run: fn(), deadline: Instant) -> bool {
++      let mut state = self.lock();
++      // Room for one acknowledgment per reader, so no reader waits to send one.
++      let (done, completed) = mpsc::sync_channel(state.readers.len());
++      let mut wakes = Vec::new();
++      let mut all_reached = true;
++      for reader in &mut state.readers {
++        if reader.visit.is_some() {
++          all_reached = false;
++          continue;
++        }
++        reader.visit = Some(Visit { run, deadline, done: done.clone() });
++        wakes.push(Arc::clone(&reader.wake));
++      }
++      drop(state);
++      drop(done);
++      for wake in &wakes {
++        wake.notify_one();
++      }
++      for _ in &wakes {
++        if completed.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {
++          return false;
++        }
++      }
++      all_reached
+     }
+-    all_reached
+   }
+ 
+   #[cfg(test)]
+@@ -242,90 +449,277 @@ mod io_pool {
+       time::{Duration, Instant},
+     };
+ 
+-    use super::{Worker, WorkerSlot, resolve_io_shards, visit_workers};
++    use super::{Limits, Pool, reader_limits};
++
++    fn pool(start: usize, max: usize, slow_ms: u64, idle_ms: u64, on_exit: fn()) -> Arc<Pool> {
++      let slow = Duration::from_millis(slow_ms);
++      let limits =
++        Limits { start, max, slow, streak: 3, stuck: slow, idle: Duration::from_millis(idle_ms) };
++      Arc::new(Pool::new(limits, on_exit))
++    }
++
++    fn live(pool: &Pool) -> usize {
++      pool.lock().readers.len()
++    }
++
++    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
++      let deadline = Instant::now() + Duration::from_secs(10);
++      while !done() {
++        assert!(Instant::now() < deadline, "timed out waiting until {what}");
++        thread::sleep(Duration::from_millis(1));
++      }
++    }
++
++    fn on_reader() -> bool {
++      thread::current().name().is_some_and(|name| name.starts_with("rolldown-io-"))
++    }
++
++    /// Submits a read that blocks until the returned sender sends or drops.
++    fn stuck_read(pool: &Arc<Pool>) -> mpsc::Sender<()> {
++      let (release, stuck) = mpsc::channel::<()>();
++      pool.submit(Box::new(move || {
++        let _ = stuck.recv();
++      }));
++      release
++    }
++
++    /// Reads that sleep `ms` and record how many ran at once.
++    fn timed_reads(pool: &Arc<Pool>, count: usize, ms: u64) -> usize {
++      let running = Arc::new(AtomicUsize::new(0));
++      let peak = Arc::new(AtomicUsize::new(0));
++      let (done, finished) = mpsc::channel();
++      for _ in 0..count {
++        let (running, peak, done) = (Arc::clone(&running), Arc::clone(&peak), done.clone());
++        pool.submit(Box::new(move || {
++          peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
++          thread::sleep(Duration::from_millis(ms));
++          running.fetch_sub(1, Ordering::SeqCst);
++          done.send(()).unwrap();
++        }));
++      }
++      for _ in 0..count {
++        finished.recv_timeout(Duration::from_secs(10)).unwrap();
++      }
++      peak.load(Ordering::SeqCst)
++    }
+ 
+-    fn reader() -> (WorkerSlot, mpsc::Receiver<super::ReadJob>) {
+-      let (sender, jobs) = mpsc::channel();
+-      (WorkerSlot::from(Some(Worker { sender, visit_pending: Arc::default() })), jobs)
++    #[test]
++    fn reader_limits_follow_the_cores() {
++      assert_eq!(reader_limits(None, 1), (1, 4));
++      assert_eq!(reader_limits(None, 3), (1, 4));
++      assert_eq!(reader_limits(None, 4), (2, 4));
++      assert_eq!(reader_limits(None, 8), (4, 8));
++      assert_eq!(reader_limits(None, 14), (4, 14));
++      assert_eq!(reader_limits(None, 64), (4, 32));
++      assert_eq!(reader_limits(Some("12"), 36), (4, 12));
++      assert_eq!(reader_limits(Some("1"), 16), (1, 1));
++      assert_eq!(reader_limits(Some("0"), 16), (4, 16));
++      assert_eq!(reader_limits(Some("invalid"), 4), (2, 4));
+     }
+ 
+     #[test]
+-    fn visits_each_started_reader_without_starting_another() {
+-      static VISITS: AtomicUsize = AtomicUsize::new(0);
+-      VISITS.store(0, Ordering::Relaxed);
+-      let (first, first_jobs) = reader();
+-      let (second, second_jobs) = reader();
+-      let (stopped, stopped_jobs) = reader();
+-      drop(stopped_jobs);
+-      let workers = [first, second, WorkerSlot::new(), WorkerSlot::from(None), stopped];
++    fn one_queue_keeps_submit_order() {
++      let pool = pool(1, 1, 1000, 10_000, || {});
++      let (tx, rx) = mpsc::channel();
++      for i in 0..200 {
++        let tx = tx.clone();
++        pool.submit(Box::new(move || tx.send((i, on_reader())).unwrap()));
++      }
++      let got: Vec<_> =
++        (0..200).map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap()).collect();
++      assert_eq!(got, (0..200).map(|i| (i, true)).collect::<Vec<_>>());
++      assert_eq!(live(&pool), 1);
++    }
++
++    #[test]
++    fn every_read_runs_once_with_many_submitters() {
++      let pool = pool(4, 4, 1000, 10_000, || {});
++      let ran = Arc::new(AtomicUsize::new(0));
+       thread::scope(|scope| {
+-        for jobs in [first_jobs, second_jobs] {
+-          scope.spawn(move || jobs.recv_timeout(Duration::from_secs(5)).unwrap()());
++        for _ in 0..8 {
++          scope.spawn(|| {
++            for _ in 0..2000 {
++              let ran = Arc::clone(&ran);
++              pool.submit(Box::new(move || {
++                ran.fetch_add(1, Ordering::Relaxed);
++              }));
++            }
++          });
+         }
+-        let visit = || {
+-          VISITS.fetch_add(1, Ordering::Relaxed);
+-        };
+-        assert!(visit_workers(&workers, visit, Instant::now() + Duration::from_secs(5)));
+-        assert_eq!(VISITS.load(Ordering::Relaxed), 2);
+-        assert!(workers[2].get().is_none());
+       });
++      wait_until("every read ran", || ran.load(Ordering::Relaxed) == 16_000);
++      wait_until("every reader sleeps", || {
++        let state = pool.lock();
++        state.jobs.is_empty() && state.searching == 0 && state.idle.len() == state.readers.len()
++      });
++      assert!((1..=4).contains(&live(&pool)));
+     }
+ 
+     #[test]
+-    fn a_blocked_reader_skips_expired_visits_and_accepts_a_retry() {
+-      let (worker, jobs) = reader();
+-      let workers = [worker];
+-      let expired_visit = || panic!("ran a visit after its deadline");
+-      assert!(!visit_workers(&workers, expired_visit, Instant::now() + Duration::from_millis(10)));
+-      assert!(!visit_workers(&workers, expired_visit, Instant::now() + Duration::from_secs(5)));
+-      jobs.try_recv().unwrap()();
+-      assert!(matches!(jobs.try_recv(), Err(mpsc::TryRecvError::Empty)));
+-
+-      thread::scope(|scope| {
+-        scope.spawn(move || jobs.recv_timeout(Duration::from_secs(5)).unwrap()());
+-        assert!(visit_workers(&workers, || {}, Instant::now() + Duration::from_secs(5)));
++    fn a_burst_wakes_every_sleeping_reader() {
++      let pool = pool(4, 4, 1000, 10_000, || {});
++      let releases: Vec<_> = (0..4).map(|_| stuck_read(&pool)).collect();
++      wait_until("four readers hold the stuck reads", || {
++        let state = pool.lock();
++        state.readers.len() == 4 && state.jobs.is_empty()
+       });
++      drop(releases);
++      wait_until("four readers sleep", || pool.lock().idle.len() == 4);
++      assert_eq!(timed_reads(&pool, 40, 5), 4);
+     }
+ 
+     #[test]
+-    fn a_reader_exiting_with_a_queued_visit_does_not_block_later_rounds() {
+-      let (worker, jobs) = reader();
+-      let workers = [worker];
+-      let visit = || panic!("the stopped reader cannot run its queued visit");
+-      assert!(!visit_workers(&workers, visit, Instant::now() + Duration::from_millis(10)));
+-      drop(jobs);
+-      assert!(visit_workers(&workers, visit, Instant::now() + Duration::from_secs(5)));
++    fn a_stuck_read_holds_back_only_its_reader() {
++      let pool = pool(2, 2, 1000, 10_000, || {});
++      let release = stuck_read(&pool);
++      wait_until("a reader holds the stuck read", || pool.lock().jobs.is_empty());
++      let (tx, rx) = mpsc::channel();
++      for i in 0..100 {
++        let tx = tx.clone();
++        pool.submit(Box::new(move || tx.send(i).unwrap()));
++      }
++      let mut got: Vec<_> =
++        (0..100).map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap()).collect();
++      got.sort_unstable();
++      assert_eq!(got, (0..100).collect::<Vec<_>>());
++      assert_eq!(live(&pool), 2);
++      release.send(()).unwrap();
+     }
+ 
+     #[test]
+-    fn macos_defaults_to_four_shards() {
+-      assert_eq!(resolve_io_shards(None, 14, true), 4);
+-      assert_eq!(resolve_io_shards(None, 36, true), 4);
+-      assert_eq!(resolve_io_shards(None, 2, true), 4);
++    fn slow_reads_add_readers_up_to_the_max() {
++      let pool = pool(1, 3, 1, 10_000, || {});
++      assert_eq!(timed_reads(&pool, 30, 5), 3);
++      assert_eq!(live(&pool), 3);
++    }
++
++    #[test]
++    fn single_slow_reads_keep_the_start_count() {
++      let pool = pool(1, 4, 2, 10_000, || {});
++      let (done, finished) = mpsc::channel();
++      for i in 0..60 {
++        let done = done.clone();
++        pool.submit(Box::new(move || {
++          thread::sleep(Duration::from_millis(if i % 2 == 0 { 4 } else { 0 }));
++          done.send(()).unwrap();
++        }));
++      }
++      for _ in 0..60 {
++        finished.recv_timeout(Duration::from_secs(10)).unwrap();
++      }
++      assert_eq!(live(&pool), 1);
+     }
+ 
+     #[test]
+-    fn non_macos_scales_with_available_parallelism() {
+-      assert_eq!(resolve_io_shards(None, 2, false), 4);
+-      assert_eq!(resolve_io_shards(None, 8, false), 8);
+-      assert_eq!(resolve_io_shards(None, 16, false), 16);
+-      assert_eq!(resolve_io_shards(None, 64, false), 32);
++    fn fast_reads_keep_the_start_count() {
++      let pool = pool(1, 4, 50, 10_000, || {});
++      timed_reads(&pool, 500, 0);
++      assert_eq!(live(&pool), 1);
+     }
+ 
+     #[test]
+-    fn respects_env_override() {
+-      assert_eq!(resolve_io_shards(Some("12"), 36, true), 12);
+-      assert_eq!(resolve_io_shards(Some("1"), 16, false), 1);
+-      assert_eq!(resolve_io_shards(Some("0"), 16, false), 16);
+-      assert_eq!(resolve_io_shards(Some("invalid"), 8, true), 4);
++    fn a_submit_adds_a_reader_when_every_reader_is_stuck() {
++      let pool = pool(1, 2, 5, 10_000, || {});
++      let release = stuck_read(&pool);
++      wait_until("the only reader holds the stuck read", || pool.lock().jobs.is_empty());
++      thread::sleep(Duration::from_millis(20));
++      let (tx, rx) = mpsc::channel();
++      pool.submit(Box::new(move || tx.send(on_reader()).unwrap()));
++      assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
++      assert_eq!(live(&pool), 2);
++      release.send(()).unwrap();
++    }
++
++    #[test]
++    fn idle_readers_exit_and_start_again_on_demand() {
++      static EXITS: AtomicUsize = AtomicUsize::new(0);
++      let pool = pool(2, 2, 1000, 30, || {
++        EXITS.fetch_add(1, Ordering::SeqCst);
++      });
++      timed_reads(&pool, 10, 2);
++      let started = usize::try_from(pool.lock().next_id).unwrap();
++      assert!(started >= 1);
++      wait_until("idle readers exit", || live(&pool) == 0);
++      wait_until("every exit hook ran", || EXITS.load(Ordering::SeqCst) == started);
++      assert_eq!(pool.lock().idle, Vec::<u64>::new());
++      timed_reads(&pool, 1, 0);
++      assert_eq!(live(&pool), 1);
++      assert_eq!(usize::try_from(pool.lock().next_id).unwrap(), started + 1);
++    }
++
++    #[test]
++    fn a_panicking_read_keeps_its_reader() {
++      let pool = pool(1, 1, 1000, 10_000, || {});
++      let (tx, rx) = mpsc::channel();
++      let (failed_tx, failed) = mpsc::channel::<()>();
++      pool.submit(Box::new(move || {
++        let _result = failed_tx;
++        panic!("test read panics");
++      }));
++      for i in 0..100 {
++        let tx = tx.clone();
++        pool.submit(Box::new(move || tx.send((i, on_reader())).unwrap()));
++      }
++      assert!(failed.recv_timeout(Duration::from_secs(10)).is_err());
++      let got: Vec<_> =
++        (0..100).map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap()).collect();
++      assert_eq!(got, (0..100).map(|i| (i, true)).collect::<Vec<_>>());
++      assert_eq!(live(&pool), 1);
++    }
++
++    #[test]
++    fn visits_reach_live_readers_and_skip_exited_ones() {
++      static VISITS: AtomicUsize = AtomicUsize::new(0);
++      let pool = pool(2, 2, 1000, 500, || {});
++      let releases = [stuck_read(&pool), stuck_read(&pool)];
++      wait_until("two readers hold the stuck reads", || {
++        let state = pool.lock();
++        state.readers.len() == 2 && state.jobs.is_empty()
++      });
++      drop(releases);
++      wait_until("both readers sleep", || pool.lock().idle.len() == 2);
++      let visit = || {
++        if on_reader() {
++          VISITS.fetch_add(1, Ordering::SeqCst);
++        }
++      };
++      assert!(pool.visit(visit, Instant::now() + Duration::from_secs(5)));
++      assert_eq!(VISITS.load(Ordering::SeqCst), 2);
++      assert_eq!(pool.lock().next_id, 2);
++      wait_until("idle readers exit", || live(&pool) == 0);
++      assert!(pool.visit(visit, Instant::now() + Duration::from_secs(5)));
++      assert_eq!(VISITS.load(Ordering::SeqCst), 2);
++      assert_eq!(pool.lock().next_id, 2);
++    }
++
++    #[test]
++    fn a_busy_reader_keeps_one_visit_and_skips_it_once_expired() {
++      static VISITS: AtomicUsize = AtomicUsize::new(0);
++      static EXPIRED: AtomicUsize = AtomicUsize::new(0);
++      let pool = pool(1, 1, 1000, 10_000, || {});
++      let release = stuck_read(&pool);
++      wait_until("the reader holds the stuck read", || pool.lock().jobs.is_empty());
++      let expired = || {
++        EXPIRED.fetch_add(1, Ordering::SeqCst);
++      };
++      assert!(!pool.visit(expired, Instant::now() + Duration::from_millis(10)));
++      assert!(!pool.visit(expired, Instant::now() + Duration::from_secs(5)));
++      release.send(()).unwrap();
++      wait_until("the reader sleeps", || pool.lock().idle.len() == 1);
++      assert!(pool.lock().readers.iter().all(|reader| reader.visit.is_none()));
++      let visit = || {
++        VISITS.fetch_add(1, Ordering::SeqCst);
++      };
++      assert!(pool.visit(visit, Instant::now() + Duration::from_secs(5)));
++      assert_eq!((VISITS.load(Ordering::SeqCst), EXPIRED.load(Ordering::SeqCst)), (1, 0));
+     }
+   }
+ }
+ 
+ #[cfg(not(target_family = "wasm"))]
+-pub use io_pool::visit_io_workers;
++pub use io_pool::{set_io_reader_exit_hook, visit_io_workers};
+ 
+-/// Read on the platform-sized native I/O pool and resume the waiting module task on completion.
++/// Read on the native reader pool and resume the waiting module task on completion.
+ /// See internal-docs/fs-and-io-scaling/implementation.md.
+ #[cfg(not(target_family = "wasm"))]
+ pub async fn read_on_io_pool<F, R>(f: F) -> R
