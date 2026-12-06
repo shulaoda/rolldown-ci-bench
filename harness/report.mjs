@@ -70,6 +70,8 @@ export function reportOne(result) {
   const hashed = result.caseNames.filter((name) => Object.keys(result.cases[name]?.hashes ?? {}).length === result.variants.length);
   if (mismatched.length === 0 && hashed.length === result.caseNames.length) {
     lines.push(`Output check: every variant wrote the same files on all ${hashed.length} cases.`, '');
+  } else if (mismatched.length === 0) {
+    lines.push(`Output check: every variant wrote the same files on ${hashed.length} cases. ${result.caseNames.length - hashed.length} case(s) were not checked because a variant failed.`, '');
   } else {
     lines.push(`Output check: **${mismatched.length} case(s) differ** (${hashed.length} of ${result.caseNames.length} cases hashed for every variant).`, '');
     for (const name of mismatched) {
