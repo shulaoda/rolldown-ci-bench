@@ -1,0 +1,288 @@
+// Diagnostic runs (workflow mode `diag`). Same install, warm-up and rotation as bench.mjs, but each
+// run also records where its time went: phase marks (rolldown CLI items) and, on Linux, per-thread
+// CPU time, run-queue wait and context switches. Items:
+//   dash       rolldown CLI, react-dashboard (JS load hook with lightningcss per CSS file)
+//   r10k       rolldown CLI, react-10000 (no JS hooks; contrast)
+//   hook-sync  diag-hookbench.mjs: 10000 virtual modules, sync resolveId/load/transform in JS
+//   hook-async the same with async hooks
+// On Linux with DIAG_WAKES=1, a last pass counts who wakes whom (bpftrace sched_waking) and the
+// futex wake calls per thread, 3 runs per item and variant, outside the timed runs.
+// Writes results/diag.json and results/diag.md.
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+import { bindingFileName, isWin, readJson, run, writeJson } from './common.mjs';
+import { runnerInfo, runnerLine } from './machine.mjs';
+import { compare, median } from './stats.mjs';
+
+// DIAG_JSON (a JSON object from the workflow input) sets DIAG_* variables.
+for (const [k, v] of Object.entries(JSON.parse(process.env.DIAG_JSON || '{}'))) {
+  if (/^DIAG_[A-Z_]+$/.test(k)) process.env[k] = String(v);
+}
+
+const plan = {
+  builds: JSON.parse(process.env.BUILDS),
+  variants: JSON.parse(process.env.VARIANTS),
+  rounds: Number(process.env.ROUNDS),
+  items: (process.env.DIAG_ITEMS || 'dash,r10k,hook-sync,hook-async').split(',').map((s) => s.trim()).filter(Boolean),
+  hookModules: process.env.DIAG_HOOK_MODULES || '10000',
+  hookBuilds: process.env.DIAG_HOOK_BUILDS || '5',
+};
+const label = process.env.RUNNER_LABEL ?? `${process.platform}-${process.arch}`;
+const work = path.resolve('work');
+const benchDir = path.join(work, 'benchmarks');
+const outDir = path.resolve('results');
+const logDir = path.join(outDir, 'logs');
+const hookUrl = pathToFileURL(path.resolve('harness', 'hook.mjs')).href;
+const preloadUrl = pathToFileURL(path.resolve('harness', 'diag-preload.mjs')).href;
+const hookbench = path.resolve('harness', 'diag-hookbench.mjs');
+const rtime = path.resolve('harness', 'rtime.py');
+const python = isWin ? 'python' : 'python3';
+fs.mkdirSync(logDir, { recursive: true });
+
+// 1. Install each build (as bench.mjs does).
+const installed = {};
+const builds = [];
+for (const build of plan.builds) {
+  const artifact = path.resolve('pkgs', `pkg__${label}__${build.name}`);
+  if (!fs.existsSync(path.join(artifact, 'meta.json'))) {
+    console.log(`::warning::build ${build.name} is missing on ${label}`);
+    continue;
+  }
+  const dir = path.join(work, 'inst', build.name);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  fs.copyFileSync(path.join(artifact, 'rolldown.tgz'), path.join(dir, 'rolldown.tgz'));
+  writeJson(path.join(dir, 'package.json'), { private: true, dependencies: { rolldown: 'file:./rolldown.tgz' } });
+  run('npm', ['install', '--no-audit', '--no-fund', '--omit=optional', '--ignore-scripts'], { cwd: dir });
+  const pkgDir = path.join(dir, 'node_modules', 'rolldown');
+  for (const sub of ['dist', path.join('dist', 'shared')]) {
+    fs.copyFileSync(path.join(artifact, 'binding.node'), path.join(pkgDir, sub, bindingFileName()));
+  }
+  installed[build.name] = pkgDir;
+  builds.push({ ...build, meta: readJson(path.join(artifact, 'meta.json')) });
+}
+const variants = plan.variants.filter((v) => installed[v.build]);
+if (!variants.length) throw new Error('no build is installed');
+
+// 2. Config wrappers that add phase marks to the CLI cases.
+const phasePlugin = `{
+  name: 'rd-diag',
+  buildStart() { globalThis.__rdDiag?.mark('buildStart'); },
+  buildEnd() { globalThis.__rdDiag?.mark('buildEnd'); },
+  renderStart() { globalThis.__rdDiag?.mark('renderStart'); },
+  generateBundle() { globalThis.__rdDiag?.mark('generateBundle'); },
+  writeBundle() { globalThis.__rdDiag?.mark('writeBundle'); },
+  closeBundle() { globalThis.__rdDiag?.mark('closeBundle'); },
+}`;
+for (const [file, base] of [['diag-dashboard.config.mjs', 'rolldown-dashboard.config.mjs'], ['diag-wrap.config.mjs', 'rolldown.config.mjs']]) {
+  fs.writeFileSync(
+    path.join(benchDir, file),
+    `import config from './${base}';\nexport default { ...config, plugins: [...[config.plugins ?? []].flat(), ${phasePlugin}] };\n`,
+  );
+}
+
+const ITEMS = {
+  dash: { env: { BENCH: 'react-dashboard' }, args: (pkg) => ['--import', hookUrl, '--import', preloadUrl, path.join(pkg, 'bin', 'cli.mjs'), '-c', 'diag-dashboard.config.mjs'] },
+  r10k: { env: { BENCH: 'react-10000' }, args: (pkg) => ['--import', hookUrl, '--import', preloadUrl, path.join(pkg, 'bin', 'cli.mjs'), '-c', 'diag-wrap.config.mjs'] },
+  'hook-sync': { env: {}, args: () => ['--import', hookUrl, hookbench, 'sync', plan.hookModules, plan.hookBuilds] },
+  'hook-async': { env: {}, args: () => ['--import', hookUrl, hookbench, 'async', plan.hookModules, plan.hookBuilds] },
+};
+for (const item of plan.items) if (!ITEMS[item]) throw new Error(`unknown diag item ${item}`);
+
+const result = {
+  version: 1,
+  kind: 'diag',
+  label,
+  date: new Date().toISOString(),
+  runner: runnerInfo(),
+  builds,
+  variants,
+  plan,
+  samples: Object.fromEntries(plan.items.map((item) => [item, Object.fromEntries(variants.map((v) => [v.name, []]))])),
+  wakes: null,
+};
+
+function runOnce(item, variant, round, kind) {
+  const pkgDir = installed[variant.build];
+  const usageFile = path.join(work, 'usage.json');
+  const diagFile = path.join(work, 'diag-run.json');
+  const logFile = path.join(work, 'last.log');
+  for (const f of [usageFile, diagFile]) fs.rmSync(f, { force: true });
+  const fd = fs.openSync(logFile, 'w');
+  const child = spawnSync(python, [rtime, usageFile, process.execPath, ...ITEMS[item].args(pkgDir)], {
+    cwd: benchDir,
+    env: { ...process.env, ...ITEMS[item].env, PKG: pkgDir, DIAG_OUT: diagFile, ...variant.env },
+    stdio: ['ignore', fd, fd],
+  });
+  fs.closeSync(fd);
+  const sample = child.status === 0 && fs.existsSync(usageFile) ? readJson(usageFile) : { code: -1 };
+  sample.round = round;
+  if (sample.code === 0 && fs.existsSync(diagFile)) sample.diag = readJson(diagFile);
+  if (sample.code !== 0) {
+    fs.copyFileSync(logFile, path.join(logDir, `${item}.${variant.name}.r${round}.${kind}.log`));
+    console.log(`::warning::${item} / ${variant.name} round ${round} (${kind}) failed`);
+    console.log(fs.readFileSync(logFile, 'utf8').split('\n').slice(-30).join('\n'));
+  }
+  return sample;
+}
+
+// 3. Timed rounds: round 1 warms every variant, later rounds warm the first; the order rotates.
+const n = variants.length;
+for (let round = 1; round <= plan.rounds; round++) {
+  for (const item of plan.items) {
+    for (const v of round === 1 ? variants : variants.slice(0, 1)) runOnce(item, v, round, 'warmup');
+    const line = [];
+    for (let k = 0; k < n; k++) {
+      const v = variants[(k + round) % n];
+      const s = runOnce(item, v, round, 'run');
+      result.samples[item][v.name].push(s);
+      line.push(`${v.name} ${s.code === 0 ? Math.round(s.wall) : 'FAILED'}`);
+    }
+    console.log(`round ${round} ${item}: ${line.join(', ')}`);
+  }
+  writeJson(path.join(outDir, 'diag.json'), result);
+}
+
+// 4. Who wakes whom (Linux, bpftrace), outside the timed runs.
+function sleep(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+function wakesPass() {
+  if (process.platform !== 'linux' || process.env.DIAG_WAKES !== '1') return null;
+  if (run('bash', ['-c', 'command -v bpftrace || (sudo apt-get update -q && sudo apt-get install -y -q bpftrace) > /dev/null'], { allowFail: true, capture: true }) === null) {
+    console.log('::warning::bpftrace is not available, no wake counts');
+    return null;
+  }
+  const script = path.join(work, 'wakes.bt');
+  fs.writeFileSync(
+    script,
+    [
+      'tracepoint:sched:sched_waking { @w[pid, tid == pid, comm, args->comm] = count(); }',
+      'tracepoint:syscalls:sys_enter_futex /(args->op & 127) == 1 || (args->op & 127) == 10/ { @fw[pid, tid == pid, comm] = count(); }',
+      'tracepoint:syscalls:sys_enter_futex /(args->op & 127) == 0 || (args->op & 127) == 9/ { @fs[pid, tid == pid, comm] = count(); }',
+      '',
+    ].join('\n'),
+  );
+  const out = path.join(work, 'wakes.txt');
+  fs.rmSync(out, { force: true });
+  const bt = spawn('sudo', ['bpftrace', '-q', '-o', out, script], { stdio: 'inherit' });
+  sleep(8000);
+  const runs = [];
+  for (const item of plan.items) {
+    for (const v of variants) {
+      for (let i = 0; i < 3; i++) {
+        const r = spawnSync(process.execPath, ITEMS[item].args(installed[v.build]), {
+          cwd: benchDir,
+          env: { ...process.env, ...ITEMS[item].env, PKG: installed[v.build], ...v.env },
+          stdio: 'ignore',
+        });
+        runs.push({ item, variant: v.name, pid: r.pid, code: r.status });
+      }
+    }
+  }
+  run('sudo', ['pkill', '-INT', '-x', 'bpftrace'], { allowFail: true });
+  for (let i = 0; i < 60 && bt.exitCode === null; i++) sleep(500);
+  const text = fs.existsSync(out) ? fs.readFileSync(out, 'utf8') : '';
+  fs.copyFileSync(out, path.join(outDir, 'wakes.txt'));
+  const rows = [];
+  for (const line of text.split('\n')) {
+    const m = line.match(/^@(w|fw|fs)\[(\d+), (\d+), (.*)\]: (\d+)$/);
+    if (!m) continue;
+    const [, map, pid, isMain, rest, count] = m;
+    const parts = rest.split(', ');
+    rows.push({ map, pid: Number(pid), js: isMain === '1', comm: parts[0], wakee: parts[1] ?? null, count: Number(count) });
+  }
+  return { runs, rows };
+}
+result.wakes = wakesPass();
+writeJson(path.join(outDir, 'diag.json'), result);
+
+// 5. Report.
+const pct = (x) => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(1)}%`;
+const PHASE = { buildStart: 'start', buildEnd: 'scan', renderStart: 'link', generateBundle: 'render', writeBundle: 'write', closeBundle: 'close', exit: 'exit' };
+const ok = (item, v) => result.samples[item][v.name].filter((s) => s.code === 0 && s.diag);
+const lines = [`## Diagnostics on ${label}`, '', `Runner: ${runnerLine(result.runner)}. Rounds: ${plan.rounds}.`, ''];
+lines.push(`Variants (first = baseline): ${variants.map((v) => `${v.name} = ${v.build}${Object.keys(v.env).length ? ` + ${JSON.stringify(v.env)}` : ''}`).join(', ')}`, '');
+lines.push('Per thread kind: run = on CPU, wait = runnable but waiting for a CPU, sleep = wall - run - wait (JS thread only), vcs / nvcs = voluntary / involuntary context switches. pool = the PR runtime workers, or main\'s first N tokio workers.', '');
+
+function row(name, values, digits = 1, withChange = true) {
+  const base = values[0];
+  const cells = values.map((xs, i) => {
+    if (!xs.length) return 'n/a';
+    const m = median(xs);
+    if (i === 0 || !withChange || !base.length) return m.toFixed(digits);
+    const c = compare(base, xs);
+    return `${m.toFixed(digits)} (${c ? `${pct(c.change)}${c.significant ? '*' : ''}` : pct(m / median(base) - 1)})`;
+  });
+  return `| ${name} | ${cells.join(' | ')} |`;
+}
+const header = () => [`| metric | ${variants.map((v) => v.name).join(' | ')} |`, `|---|${'---|'.repeat(variants.length)}`];
+const g = (groups, kind, field) => groups?.[kind]?.[field] ?? 0;
+
+for (const item of plan.items) {
+  lines.push(`### ${item}`, '', ...header());
+  const per = variants.map((v) => ok(item, v));
+  lines.push(row('wall ms (process)', per.map((ss) => ss.map((s) => s.wall)), 0));
+  lines.push(row('CPU ms (process)', per.map((ss) => ss.map((s) => s.user + s.sys)), 0));
+  if (item.startsWith('hook')) {
+    const b = Number(plan.hookBuilds);
+    lines.push(row('build ms (median in process)', per.map((ss) => ss.map((s) => median(s.diag.times)))));
+    lines.push(row('hook calls per build', per.map((ss) => ss.map((s) => s.diag.callsPerBuild)), 0, false));
+    lines.push(row('JS run ms / build', per.map((ss) => ss.map((s) => g(s.diag.groups, 'js', 'runMs') / b))));
+    lines.push(row('JS wait ms / build', per.map((ss) => ss.map((s) => g(s.diag.groups, 'js', 'waitMs') / b))));
+    lines.push(row('JS sleep ms / build', per.map((ss) => ss.map((s) => (s.diag.ms - g(s.diag.groups, 'js', 'runMs') - g(s.diag.groups, 'js', 'waitMs')) / b))));
+    lines.push(row('JS loop idle ms / build (ELU)', per.map((ss) => ss.map((s) => s.diag.elu.idleMs / b))));
+    lines.push(row('JS vcs / build', per.map((ss) => ss.map((s) => g(s.diag.groups, 'js', 'vcs') / b)), 0));
+    lines.push(row('JS nvcs / build', per.map((ss) => ss.map((s) => g(s.diag.groups, 'js', 'nvcs') / b)), 0));
+    for (const kind of ['pool', 'worker-other', 'io']) {
+      lines.push(row(`${kind} run ms / build`, per.map((ss) => ss.map((s) => g(s.diag.groups, kind, 'runMs') / b))));
+      lines.push(row(`${kind} wait ms / build`, per.map((ss) => ss.map((s) => g(s.diag.groups, kind, 'waitMs') / b))));
+      lines.push(row(`${kind} vcs / build`, per.map((ss) => ss.map((s) => g(s.diag.groups, kind, 'vcs') / b)), 0));
+      lines.push(row(`${kind} nvcs / build`, per.map((ss) => ss.map((s) => g(s.diag.groups, kind, 'nvcs') / b)), 0));
+    }
+  } else {
+    const phaseOf = (s, to) => s.diag.phases.find((p) => p.to === to);
+    for (const [to, name] of Object.entries(PHASE)) {
+      const has = per.some((ss) => ss.some((s) => phaseOf(s, to)));
+      if (!has) continue;
+      const pick = (f) => per.map((ss) => ss.map((s) => phaseOf(s, to)).filter(Boolean).map(f));
+      lines.push(row(`**${name}** ms`, pick((p) => p.ms)));
+      if (process.platform === 'linux') {
+        lines.push(row(`${name}: JS run ms`, pick((p) => g(p.groups, 'js', 'runMs'))));
+        lines.push(row(`${name}: JS wait ms`, pick((p) => g(p.groups, 'js', 'waitMs'))));
+        lines.push(row(`${name}: JS sleep ms`, pick((p) => p.ms - g(p.groups, 'js', 'runMs') - g(p.groups, 'js', 'waitMs'))));
+        lines.push(row(`${name}: pool run ms`, pick((p) => g(p.groups, 'pool', 'runMs'))));
+        lines.push(row(`${name}: pool wait ms`, pick((p) => g(p.groups, 'pool', 'waitMs'))));
+        lines.push(row(`${name}: pool vcs`, pick((p) => g(p.groups, 'pool', 'vcs')), 0));
+        lines.push(row(`${name}: other workers run ms`, pick((p) => g(p.groups, 'worker-other', 'runMs'))));
+        lines.push(row(`${name}: io run ms`, pick((p) => g(p.groups, 'io', 'runMs'))));
+        lines.push(row(`${name}: io wait ms`, pick((p) => g(p.groups, 'io', 'waitMs'))));
+      }
+    }
+  }
+  lines.push('');
+}
+
+if (result.wakes) {
+  lines.push('### Wakes (bpftrace, mean per run, 3 runs each)', '', '| item | variant | JS wakes issued | JS futex wakes | JS futex waits | pool wakes issued | all wakes in process | JS woken by |', '|---|---|---|---|---|---|---|---|');
+  for (const item of plan.items) {
+    for (const v of variants) {
+      const pids = new Set(result.wakes.runs.filter((r) => r.item === item && r.variant === v.name).map((r) => r.pid));
+      const rows = result.wakes.rows.filter((r) => pids.has(r.pid));
+      const sum = (f) => rows.filter(f).reduce((a, r) => a + r.count, 0) / Math.max(1, pids.size);
+      const isPool = (c) => c.startsWith('rolldown-runtim') || c === 'rolldown-worker';
+      const wokeJs = {};
+      for (const r of rows.filter((r) => r.map === 'w' && r.wakee === 'node')) wokeJs[r.js ? 'js' : r.comm] = (wokeJs[r.js ? 'js' : r.comm] ?? 0) + r.count / pids.size;
+      lines.push(
+        `| ${item} | ${v.name} | ${sum((r) => r.map === 'w' && r.js).toFixed(0)} | ${sum((r) => r.map === 'fw' && r.js).toFixed(0)} | ${sum((r) => r.map === 'fs' && r.js).toFixed(0)} | ${sum((r) => r.map === 'w' && isPool(r.comm)).toFixed(0)} | ${sum((r) => r.map === 'w').toFixed(0)} | ${Object.entries(wokeJs).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, c]) => `${k} ${c.toFixed(0)}`).join(', ')} |`,
+      );
+    }
+  }
+  lines.push('', '"JS woken by" counts wakes of threads named node (the JS thread and unnamed threads).', '');
+}
+
+fs.writeFileSync(path.join(outDir, 'diag.md'), `${lines.join('\n')}\n`);
+console.log(lines.join('\n'));
