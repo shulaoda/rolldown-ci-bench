@@ -30,6 +30,8 @@ if (toolchain) run('rustup', ['toolchain', 'install', toolchain, '--profile', 'm
 
 // The official release builds set TARGET_CC=clang (for mimalloc).
 const cargoEnv = run('clang', ['--version'], { capture: true, allowFail: true }) === null ? {} : { TARGET_CC: 'clang' };
+// Extra cargo settings of this build, e.g. CARGO_PROFILE_RELEASE_STRIP=none for a profile with symbols.
+Object.assign(cargoEnv, build.env ?? {});
 // Crates from another source (see plan.mjs): fetched next to src/, patched, and given to cargo as
 // [patch.crates-io] paths, which take precedence over the [patch] table of Cargo.toml.
 const cargoConfig = [];
