@@ -1,0 +1,106 @@
+--- a/src/async_runtime.rs
++++ b/src/async_runtime.rs
+@@ -338,6 +338,38 @@
+ #[cfg(napi_runtime_os_threads)]
+ const MAX_DRAIN_SPIN: Duration = Duration::from_micros(100);
+ 
++/// Diagnostic overrides, read once from the environment (experiment builds only).
++/// NAPI_RUNTIME_SPIN_US: idle spin length in us (0 = no spin). NAPI_RUNTIME_SPIN_YIELD=1: yield
++/// the CPU between spin rounds. NAPI_RUNTIME_LINGER_US: drainer linger in us.
++/// NAPI_RUNTIME_SPIN_IDLE_MIN=k: spin only when at least k lanes are idle (this one included).
++/// NAPI_RUNTIME_FOREIGN_FIRST=1: a drainer that a spin or a linger wake brought back takes the
++/// other threads' queue (injector) first for its next runnable.
++fn knob(name: &'static str) -> Option<u64> {
++  static KNOBS: std::sync::OnceLock<[Option<u64>; 5]> = std::sync::OnceLock::new();
++  let knobs = KNOBS.get_or_init(|| {
++    [
++      "NAPI_RUNTIME_SPIN_US",
++      "NAPI_RUNTIME_SPIN_YIELD",
++      "NAPI_RUNTIME_LINGER_US",
++      "NAPI_RUNTIME_SPIN_IDLE_MIN",
++      "NAPI_RUNTIME_FOREIGN_FIRST",
++    ]
++    .map(|key| std::env::var(key).ok().and_then(|v| v.parse().ok()))
++  });
++  match name {
++    "spin_us" => knobs[0],
++    "spin_yield" => knobs[1],
++    "linger_us" => knobs[2],
++    "spin_idle_min" => knobs[3],
++    "foreign_first" => knobs[4],
++    _ => None,
++  }
++}
++
++thread_local! {
++  static FOREIGN_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
+ /// Ceiling on the frame residence bound so an absurd [`DRAIN_LINGER_ENV`]
+ /// value cannot arm a deadline beyond the platform's representable range.
+ #[cfg(napi_runtime_os_threads)]
+@@ -5912,7 +5944,9 @@
+         // Defensive re-clamp: production options were already clamped by
+         // `RuntimeOptions::validate`, but direct executor unit tests construct
+         // from unvalidated options.
+-        let budget = options.drain_linger.min(MAX_DRAIN_LINGER);
++        let budget = knob("linger_us")
++          .map_or(options.drain_linger, Duration::from_micros)
++          .min(MAX_DRAIN_LINGER);
+         (!budget.is_zero()).then_some(budget)
+       },
+       deadlock_state,
+@@ -6276,10 +6310,23 @@
+           break 'frame;
+         }
+         // Only a drainer that would linger spins, and never past its deadline.
+-        let spin = (budget / DRAIN_SPIN_DIVISOR)
++        let mut spin = knob("spin_us")
++          .map_or(budget / DRAIN_SPIN_DIVISOR, Duration::from_micros)
+           .min(MAX_DRAIN_SPIN)
+           .min(deadline - now);
++        if let Some(min_idle) = knob("spin_idle_min") {
++          let busy_others = self
++            .active_drainers
++            .load(Ordering::Relaxed)
++            .saturating_sub(1 + self.parked_drivers.count.load(Ordering::Relaxed));
++          if (self.max_drainers.saturating_sub(busy_others) as u64) < min_idle {
++            spin = Duration::ZERO;
++          }
++        }
+         if self.spin_for_work(spin) {
++          if knob("foreign_first") == Some(1) {
++            FOREIGN_NEXT.with(|f| f.set(true));
++          }
+           idle_deadline = None;
+           continue;
+         }
+@@ -6316,6 +6363,9 @@
+         let woken = state.parker.park_timeout(deadline - now);
+         self.parked_drivers.deregister(&state.parker);
+         self.take_counted_wake(&state.parker);
++        if woken && knob("foreign_first") == Some(1) {
++          FOREIGN_NEXT.with(|f| f.set(true));
++        }
+         if woken || state.parker.consume_permit() || self.has_queued_work_for_role(true) {
+           continue 'frame;
+         }
+@@ -6383,6 +6433,9 @@
+           break 'spin;
+         }
+         std::hint::spin_loop();
++      }
++      if knob("spin_yield") == Some(1) {
++        std::thread::yield_now();
+       }
+       if Instant::now() >= deadline || self.stop.is_stopping() {
+         break;
+@@ -6606,7 +6659,7 @@
+       let next = takes.get().wrapping_add(1);
+       takes.set(next);
+       next % 61 == 0
+-    });
++    }) | FOREIGN_NEXT.with(|f| f.replace(false));
+     if foreign_first {
+       steal_from(&self.injector).or_else(|| steal_from(&self.local))
+     } else {
