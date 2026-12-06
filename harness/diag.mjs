@@ -405,6 +405,8 @@ for (const item of plan.items) {
         lines.push(row(`${name}: pool run ms`, pick((p) => g(p.groups, 'pool', 'runMs'))));
         lines.push(row(`${name}: pool wait ms`, pick((p) => g(p.groups, 'pool', 'waitMs'))));
         lines.push(row(`${name}: pool vcs`, pick((p) => g(p.groups, 'pool', 'vcs')), 0));
+        lines.push(row(`${name}: pool minor faults`, pick((p) => g(p.groups, 'pool', 'minflt')), 0));
+        lines.push(row(`${name}: io minor faults`, pick((p) => g(p.groups, 'io', 'minflt')), 0));
         lines.push(row(`${name}: other workers run ms`, pick((p) => g(p.groups, 'worker-other', 'runMs'))));
         lines.push(row(`${name}: io run ms`, pick((p) => g(p.groups, 'io', 'runMs'))));
         lines.push(row(`${name}: io wait ms`, pick((p) => g(p.groups, 'io', 'waitMs'))));

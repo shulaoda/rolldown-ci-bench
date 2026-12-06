@@ -14,7 +14,10 @@ export function threadStats() {
       const status = fs.readFileSync(`${base}/status`, 'utf8');
       const vcs = Number(status.match(/^voluntary_ctxt_switches:\s+(\d+)/m)?.[1] ?? 0);
       const nvcs = Number(status.match(/^nonvoluntary_ctxt_switches:\s+(\d+)/m)?.[1] ?? 0);
-      out.push({ tid: Number(tid), comm, run, wait, slices, vcs, nvcs });
+      // Minor page faults (field 10 of stat, counted after the comm field, which may hold spaces).
+      const stat = fs.readFileSync(`${base}/stat`, 'utf8');
+      const minflt = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[7] ?? 0);
+      out.push({ tid: Number(tid), comm, run, wait, slices, vcs, nvcs, minflt });
     } catch {
       // The thread exited while we read it.
     }
@@ -46,7 +49,7 @@ export function classify(threads, pid = process.pid, pool = 0) {
   return new Map(threads.map((t) => [t.tid, kind(t)]));
 }
 
-const FIELDS = ['run', 'wait', 'slices', 'vcs', 'nvcs'];
+const FIELDS = ['run', 'wait', 'slices', 'vcs', 'nvcs', 'minflt'];
 
 // Sum of (after - before) per kind. A thread missing in `before` started in between.
 export function groupDelta(before, after, kinds) {
@@ -54,10 +57,10 @@ export function groupDelta(before, after, kinds) {
   const groups = {};
   for (const t of after ?? []) {
     const k = kinds.get(t.tid) ?? 'unknown';
-    const g = (groups[k] ??= { threads: 0, run: 0, wait: 0, slices: 0, vcs: 0, nvcs: 0 });
+    const g = (groups[k] ??= { threads: 0, run: 0, wait: 0, slices: 0, vcs: 0, nvcs: 0, minflt: 0 });
     const p = prev.get(t.tid);
     g.threads++;
-    for (const f of FIELDS) g[f] += t[f] - (p ? p[f] : 0);
+    for (const f of FIELDS) g[f] += (t[f] ?? 0) - (p ? (p[f] ?? 0) : 0);
   }
   for (const g of Object.values(groups)) {
     g.runMs = g.run / 1e6;
