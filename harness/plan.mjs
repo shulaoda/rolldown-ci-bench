@@ -42,7 +42,8 @@ const recipe = crypto
 
 const builds = [];
 for (const raw of parseList('builds', process.env.INPUT_BUILDS)) {
-  const build = { name: raw.name, repo: raw.repo ?? 'rolldown/rolldown', sha: raw.sha ?? null, pr: raw.pr ?? null, patch: raw.patch ?? null, deps: raw.deps ?? [] };
+  const build = { name: raw.name, repo: raw.repo ?? 'rolldown/rolldown', sha: raw.sha ?? null, pr: raw.pr ?? null, patch: raw.patch ?? null, deps: raw.deps ?? [], env: raw.env ?? {} };
+  if (typeof build.env !== 'object' || Object.entries(build.env).some(([k, v]) => !/^CARGO_[A-Z0-9_]+$/.test(k) || typeof v !== 'string')) fail(`build ${build.name}: env takes CARGO_* string values only`);
   if (!NAME.test(build.name ?? '')) fail(`build name ${JSON.stringify(build.name)} must match ${NAME}`);
   if (builds.some((b) => b.name === build.name)) fail(`build name ${build.name} is used twice`);
   if (!/^[\w.-]+\/[\w.-]+$/.test(build.repo)) fail(`build ${build.name}: bad repo ${build.repo}`);
@@ -76,6 +77,9 @@ for (const raw of parseList('builds', process.env.INPUT_BUILDS)) {
   build.sha = commit.sha;
   build.patchSha256 = build.patch ? crypto.createHash('sha256').update(fs.readFileSync(build.patch)).digest('hex') : null;
   build.key = `${build.sha}-${build.patchSha256 ? build.patchSha256.slice(0, 16) : 'nopatch'}-${recipe}`;
+  if (Object.keys(build.env).length) {
+    build.key += `-env-${crypto.createHash('sha256').update(JSON.stringify(build.env)).digest('hex').slice(0, 12)}`;
+  }
   if (build.deps.length) {
     const hash = crypto.createHash('sha256').update(JSON.stringify(build.deps));
     for (const dep of build.deps) for (const p of dep.patches ?? []) hash.update(fs.readFileSync(p.file));

@@ -264,6 +264,54 @@ function wakesPass() {
   return { runs, rows };
 }
 result.wakes = wakesPass();
+
+// 5. Where the CPU goes (Linux, DIAG_PERF=1): perf record (cpu-clock, 1999 Hz, no call graph) of 3 runs
+// per item (DIAG_PERF_ITEMS, default dash) and variant; samples per thread kind and per symbol. Needs
+// builds with symbols (build env CARGO_PROFILE_RELEASE_STRIP=none).
+function perfPass() {
+  if (process.platform !== 'linux' || process.env.DIAG_PERF !== '1') return null;
+  const ok = run('bash', ['-c', 'command -v perf > /dev/null && perf --version > /dev/null 2>&1 || (sudo apt-get update -q > /dev/null && sudo apt-get install -y -q linux-tools-$(uname -r) linux-tools-generic > /dev/null 2>&1); perf --version'], { allowFail: true, capture: true });
+  if (ok === null) {
+    console.log('::warning::perf is not available');
+    return null;
+  }
+  run('sudo', ['sysctl', '-w', 'kernel.perf_event_paranoid=-1'], { allowFail: true });
+  run('sudo', ['sysctl', '-w', 'kernel.kptr_restrict=0'], { allowFail: true });
+  const items = (process.env.DIAG_PERF_ITEMS || 'dash').split(',');
+  const out = {};
+  for (const item of items) {
+    out[item] = {};
+    for (const v of variants) {
+      const acc = { runs: 0, comm: {}, sym: {} };
+      for (let i = 0; i < 3; i++) {
+        const data = path.join(work, 'perf.data');
+        fs.rmSync(data, { force: true });
+        const r = spawnSync('perf', ['record', '-q', '-F', '1999', '-e', 'cpu-clock', '-o', data, '--', process.execPath, ...ITEMS[item].args(installed[v.build])], {
+          cwd: benchDir,
+          env: { ...process.env, ...ITEMS[item].env, PKG: installed[v.build], ...v.env },
+          stdio: 'ignore',
+        });
+        if (r.status !== 0) continue;
+        const rep = spawnSync('perf', ['report', '-i', data, '--stdio', '--no-children', '-n', '--sort', 'comm,dso,sym', '-t', '^'], { encoding: 'utf8', maxBuffer: 1 << 28 });
+        acc.runs++;
+        for (const line of (rep.stdout ?? '').split('\n')) {
+          if (!line || line.startsWith('#')) continue;
+          const f = line.split('^').map((x) => x.trim());
+          if (f.length < 5) continue;
+          const n = Number(f[1]);
+          if (!Number.isFinite(n)) continue;
+          const comm = f[2].replace(/\d+$/, '');
+          const sym = `${f[3]} ${f[4]}`.replace(/\[[.k]\] /, '');
+          acc.comm[comm] = (acc.comm[comm] ?? 0) + n;
+          acc.sym[sym] = (acc.sym[sym] ?? 0) + n;
+        }
+      }
+      out[item][v.name] = acc;
+    }
+  }
+  return out;
+}
+result.perf = perfPass();
 writeJson(path.join(outDir, 'diag.json'), result);
 
 // 5. Report.
@@ -370,5 +418,23 @@ if (result.wakes) {
   lines.push('', '"JS woken by" counts wakes of threads named node (the JS thread and unnamed threads).', '');
 }
 
+if (result.perf) {
+  for (const [item, byVariant] of Object.entries(result.perf)) {
+    const base = variants[0].name;
+    const per = (acc, key, field) => (acc && acc.runs ? (acc[field][key] ?? 0) / acc.runs : 0);
+    lines.push(`### perf ${item}: cpu-clock samples per run (1999 Hz, so 1 sample ~ 0.5 ms)`, '');
+    const comms = [...new Set(Object.values(byVariant).flatMap((acc) => Object.keys(acc.comm)))].sort();
+    lines.push(`| thread | ${variants.map((v) => v.name).join(' | ')} |`, `|---|${'---|'.repeat(variants.length)}`);
+    for (const c of comms) lines.push(`| ${c} | ${variants.map((v) => per(byVariant[v.name], c, 'comm').toFixed(0)).join(' | ')} |`);
+    for (const v of variants.slice(1)) {
+      const syms = new Set([...Object.keys(byVariant[base]?.sym ?? {}), ...Object.keys(byVariant[v.name]?.sym ?? {})]);
+      const diffs = [...syms].map((k) => [k, per(byVariant[v.name], k, 'sym') - per(byVariant[base], k, 'sym'), per(byVariant[base], k, 'sym')]);
+      diffs.sort((x, y) => Math.abs(y[1]) - Math.abs(x[1]));
+      lines.push('', `Largest symbol changes, ${v.name} minus ${base} (samples per run; base value in brackets):`, '');
+      for (const [k, d, b] of diffs.slice(0, 40)) lines.push(`- ${d >= 0 ? '+' : ''}${d.toFixed(1)} (${b.toFixed(1)}) \`${k.slice(0, 160)}\``);
+    }
+    lines.push('');
+  }
+}
 fs.writeFileSync(path.join(outDir, 'diag.md'), `${lines.join('\n')}\n`);
 console.log(lines.join('\n'));
