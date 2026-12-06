@@ -36,6 +36,14 @@ const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 // 1. Install each build into its own directory: its packed package plus its own native binding.
 // The A/A control gets a second install of its build. Each install is checked against the sha256
 // values the build recorded, once, before the timed runs.
+// download-artifact unpacks a lone matching artifact straight into pkgs/, not into its own folder.
+if (plan.builds.length === 1 && fs.existsSync(path.resolve('pkgs', 'meta.json'))) {
+  const only = path.resolve('pkgs', `pkg__${label}__${plan.builds[0].name}`);
+  fs.mkdirSync(only, { recursive: true });
+  for (const entry of fs.readdirSync('pkgs')) {
+    if (path.resolve('pkgs', entry) !== only) fs.renameSync(path.resolve('pkgs', entry), path.join(only, entry));
+  }
+}
 const metas = {};
 for (const build of plan.builds) {
   const file = path.resolve('pkgs', `pkg__${label}__${build.name}`, 'meta.json');
