@@ -16,6 +16,8 @@ gh workflow run ab.yml -R shulaoda/rolldown-ci-bench \
 Inputs:
 
 - `builds`: JSON list. Each build has a `name` (letters, digits, `.` and `-`), a `sha` (sha, short sha or branch) or a `pr` number (its current head), an optional `repo` (default `rolldown/rolldown`) and an optional `patch` (a file under `patches/` in this repo, applied with `git apply`).
+  An optional `deps` list builds crates from another source: `{"crate":"napi","version":"3.16.3","patches":[{"file":"patches/x.patch"}]}` (from crates.io) or `{"repo":"owner/name","sha":"<40 hex>","patches":[{"file":"patches/x.patch","dir":"crates/napi"}],"crates":{"napi":"crates/napi"}}` (a public git commit). They reach cargo as `[patch.crates-io]` paths.
+- `mode`: `bench` (default) or `diag`: `harness/diag.mjs` records where the time goes (phase marks, per-thread run-queue wait and context switches on Linux, a JS hook benchmark, optional wake counts and per-call napi traces). `diag` takes `DIAG_*` settings as a JSON object.
 - `variants`: JSON list of `{name, build, env}`. One build can run under several env settings. The first variant is the baseline. Empty means one variant per build.
 - `cases`: `all` (default) or a comma-separated list.
 - `rounds`: measured runs per case and variant (default 10). `balanced` or `<number> balanced` rounds the number up to a full order period (see Order below): the variant count, or twice that when it is odd.

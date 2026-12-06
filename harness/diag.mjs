@@ -105,22 +105,88 @@ const result = {
   wakes: null,
 };
 
+// Per-call timing from builds with patches/napi-trace.patch (NAPI_HOOK_TRACE). Columns are ns
+// stamps; 0 = not reached. The first 1/(builds+1) of the calls (the warm-up build) is dropped.
+const TRACE_SEGMENTS = {
+  submitCost: (r) => r.queued - r.submit, // worker: napi_call_threadsafe_function
+  queueWait: (r) => r.dispatch - r.submit, // until the JS thread starts the call
+  args: (r) => r.js_call - r.dispatch, // JS thread: arguments to JS values
+  js: (r) => r.js_ret - r.js_call, // the JS function (sync part)
+  convert: (r) => r.send - r.js_ret, // return value to Rust (a promise: then/catch set up)
+  wake: (r) => r.sent - r.send, // JS thread: oneshot send + waking the task
+  wakeToReady: (r) => r.ready - r.sent, // until a worker polls the task and sees the value
+  thenWake: (r) => (r.then ? r.then_sent - r.then : null), // async: the promise's then -> wake
+  thenToReady: (r) => (r.then && r.pready ? r.pready - r.then_sent : null), // async: until a worker sees it
+};
+const pctl = (xs, q) => xs[Math.min(xs.length - 1, Math.floor(q * xs.length))];
+function analyzeTrace(file, builds) {
+  if (!fs.existsSync(file)) return null;
+  const text = fs.readFileSync(file, 'utf8').split('\n');
+  const threads = text.filter((l) => l.startsWith('# thread ')).map((l) => l.slice(9));
+  const head = text.find((l) => l.startsWith('id,')).split(',');
+  let rows = [];
+  for (const line of text) {
+    if (!line || line.startsWith('#') || line.startsWith('id,')) continue;
+    const v = line.split(',').map(Number);
+    const r = Object.fromEntries(head.map((h, i) => [h, v[i]]));
+    if (r.submit && r.dispatch && r.sent && r.ready) rows.push(r);
+  }
+  const all = rows.length;
+  rows = rows.filter((r) => r.id > all / ((builds || 0) + 1));
+  const segs = {};
+  for (const [name, f] of Object.entries(TRACE_SEGMENTS)) {
+    const xs = rows.map(f).filter((x) => x != null && Number.isFinite(x)).sort((a, b) => a - b);
+    if (!xs.length) continue;
+    const sum = xs.reduce((a, b) => a + b, 0);
+    segs[name] = { n: xs.length, p50: pctl(xs, 0.5), p90: pctl(xs, 0.9), p99: pctl(xs, 0.99), mean: sum / xs.length, sumMs: sum / 1e6 };
+  }
+  // JS thread: union of [dispatch, sent] and [then, then_sent]; the rest of the span is the time
+  // the JS thread spent outside our calls (idle, other callbacks, GC).
+  const iv = [];
+  for (const r of rows) {
+    iv.push([r.dispatch, r.sent]);
+    if (r.then && r.then_sent) iv.push([r.then, r.then_sent]);
+  }
+  iv.sort((a, b) => a[0] - b[0]);
+  let busy = 0;
+  let end = 0;
+  for (const [a, b] of iv) {
+    if (b <= end) continue;
+    busy += b - Math.max(a, end);
+    end = b;
+  }
+  const span = iv.length ? end - iv[0][0] : 0;
+  const sameThread = rows.filter((r) => (r.threads & 0xffff) === ((r.threads >> 16) & 0xffff)).length;
+  return { calls: rows.length, droppedWarmup: all - rows.length, segs, jsBusyMs: busy / 1e6, jsSpanMs: span / 1e6, readyOnSubmitThread: rows.length ? sameThread / rows.length : null, threads };
+}
+
 function runOnce(item, variant, round, kind) {
   const pkgDir = installed[variant.build];
   const usageFile = path.join(work, 'usage.json');
   const diagFile = path.join(work, 'diag-run.json');
   const logFile = path.join(work, 'last.log');
-  for (const f of [usageFile, diagFile]) fs.rmSync(f, { force: true });
+  const traceFile = path.join(work, 'trace.csv');
+  for (const f of [usageFile, diagFile, traceFile]) fs.rmSync(f, { force: true });
+  const traceEnv = process.env.DIAG_TRACE === '1' ? { NAPI_HOOK_TRACE: traceFile } : {};
   const fd = fs.openSync(logFile, 'w');
   const child = spawnSync(python, [rtime, usageFile, process.execPath, ...ITEMS[item].args(pkgDir)], {
     cwd: benchDir,
-    env: { ...process.env, ...ITEMS[item].env, PKG: pkgDir, DIAG_OUT: diagFile, ...variant.env },
+    env: { ...process.env, ...ITEMS[item].env, PKG: pkgDir, DIAG_OUT: diagFile, ...traceEnv, ...variant.env },
     stdio: ['ignore', fd, fd],
   });
   fs.closeSync(fd);
   const sample = child.status === 0 && fs.existsSync(usageFile) ? readJson(usageFile) : { code: -1 };
   sample.round = round;
   if (sample.code === 0 && fs.existsSync(diagFile)) sample.diag = readJson(diagFile);
+  if (sample.code === 0 && fs.existsSync(traceFile)) {
+    sample.trace = analyzeTrace(traceFile, item.startsWith('hook') ? Number(plan.hookBuilds) : 0);
+    // Keep one raw trace per item and variant.
+    const keep = path.join(outDir, 'traces', `${item}.${variant.name}.csv`);
+    if (kind === 'run' && !fs.existsSync(keep)) {
+      fs.mkdirSync(path.dirname(keep), { recursive: true });
+      fs.copyFileSync(traceFile, keep);
+    }
+  }
   if (sample.code !== 0) {
     fs.copyFileSync(logFile, path.join(logDir, `${item}.${variant.name}.r${round}.${kind}.log`));
     console.log(`::warning::${item} / ${variant.name} round ${round} (${kind}) failed`);
@@ -263,6 +329,26 @@ for (const item of plan.items) {
       }
     }
   }
+  lines.push('');
+}
+
+const traced = plan.items.filter((item) => variants.some((v) => ok(item, v).some((s) => s.trace)));
+for (const item of traced) {
+  lines.push(`### ${item}: per-call segments (napi trace), medians over runs of the per-run value, ns`, '', ...header());
+  const per = variants.map((v) => ok(item, v).filter((s) => s.trace));
+  lines.push(row('traced calls per run', per.map((ss) => ss.map((s) => s.trace.calls)), 0, false));
+  for (const seg of Object.keys(TRACE_SEGMENTS)) {
+    for (const stat of ['p50', 'p90', 'mean']) {
+      const vals = per.map((ss) => ss.map((s) => s.trace.segs[seg]?.[stat]).filter((x) => x != null));
+      if (vals.some((x) => x.length)) lines.push(row(`${seg} ${stat}`, vals, 0));
+    }
+    const sums = per.map((ss) => ss.map((s) => s.trace.segs[seg]?.sumMs).filter((x) => x != null));
+    if (sums.some((x) => x.length)) lines.push(row(`${seg} sum ms/run`, sums, 1));
+  }
+  lines.push(row('JS busy in calls ms/run', per.map((ss) => ss.map((s) => s.trace.jsBusyMs))));
+  lines.push(row('JS span ms/run', per.map((ss) => ss.map((s) => s.trace.jsSpanMs))));
+  lines.push(row('JS outside calls ms/run', per.map((ss) => ss.map((s) => s.trace.jsSpanMs - s.trace.jsBusyMs))));
+  lines.push(row('ready on submit thread', per.map((ss) => ss.map((s) => s.trace.readyOnSubmitThread)), 2, false));
   lines.push('');
 }
 

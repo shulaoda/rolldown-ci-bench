@@ -30,8 +30,32 @@ if (toolchain) run('rustup', ['toolchain', 'install', toolchain, '--profile', 'm
 
 // The official release builds set TARGET_CC=clang (for mimalloc).
 const cargoEnv = run('clang', ['--version'], { capture: true, allowFail: true }) === null ? {} : { TARGET_CC: 'clang' };
+// Crates from another source (see plan.mjs): fetched next to src/, patched, and given to cargo as
+// [patch.crates-io] paths, which take precedence over the [patch] table of Cargo.toml.
+const cargoConfig = [];
+for (const [i, dep] of (build.deps ?? []).entries()) {
+  const dir = path.resolve(`dep${i}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  if (dep.crate) {
+    run('bash', ['-c', `curl -sSfL "https://static.crates.io/crates/${dep.crate}/${dep.crate}-${dep.version}.crate" | tar xz -C "${dir}" --strip-components=1`]);
+    // Its own repository, so `git apply` takes the patch paths from here, not from this repo.
+    run('git', ['init', '-q', dir]);
+  } else {
+    run('git', ['init', '-q', dir]);
+    run('git', ['-C', dir, 'remote', 'add', 'origin', `https://github.com/${dep.repo}.git`]);
+    run('git', ['-C', dir, 'fetch', '-q', '--depth', '1', 'origin', dep.sha]);
+    run('git', ['-C', dir, 'checkout', '-q', '--detach', 'FETCH_HEAD']);
+  }
+  for (const p of dep.patches ?? []) {
+    run('git', ['apply', '--whitespace=nowarn', ...(p.dir ? [`--directory=${p.dir}`] : []), path.resolve(p.file)], { cwd: dir });
+  }
+  for (const [crate, sub] of Object.entries(dep.crates ?? { [dep.crate]: '.' })) {
+    cargoConfig.push('--config', `patch.crates-io.${crate}.path=${JSON.stringify(path.join(dir, sub).split(path.sep).join('/'))}`);
+  }
+}
 const started = Date.now();
-run('cargo', ['build', '-p', 'rolldown_binding', '--release'], { cwd: src, env: cargoEnv });
+run('cargo', [...cargoConfig, 'build', '-p', 'rolldown_binding', '--release'], { cwd: src, env: cargoEnv });
 const cargoSeconds = Math.round((Date.now() - started) / 1000);
 
 const binding = path.join(out, 'binding.node');

@@ -42,7 +42,7 @@ const recipe = crypto
 
 const builds = [];
 for (const raw of parseList('builds', process.env.INPUT_BUILDS)) {
-  const build = { name: raw.name, repo: raw.repo ?? 'rolldown/rolldown', sha: raw.sha ?? null, pr: raw.pr ?? null, patch: raw.patch ?? null };
+  const build = { name: raw.name, repo: raw.repo ?? 'rolldown/rolldown', sha: raw.sha ?? null, pr: raw.pr ?? null, patch: raw.patch ?? null, deps: raw.deps ?? [] };
   if (!NAME.test(build.name ?? '')) fail(`build name ${JSON.stringify(build.name)} must match ${NAME}`);
   if (builds.some((b) => b.name === build.name)) fail(`build name ${build.name} is used twice`);
   if (!/^[\w.-]+\/[\w.-]+$/.test(build.repo)) fail(`build ${build.name}: bad repo ${build.repo}`);
@@ -52,6 +52,22 @@ for (const raw of parseList('builds', process.env.INPUT_BUILDS)) {
     if (!/^patches\/[\w./-]+$/.test(build.patch) || build.patch.includes('..')) fail(`build ${build.name}: patch must be a path under patches/`);
     if (!fs.existsSync(build.patch)) fail(`build ${build.name}: ${build.patch} does not exist in this repo`);
   }
+  // Crates built from another source than the lockfile's: a crates.io version or a public git
+  // commit, each with optional patch files, passed to cargo as [patch.crates-io] paths.
+  const patchFile = (file) => /^patches\/[\w./-]+$/.test(file ?? '') && !file.includes('..') && fs.existsSync(file);
+  if (!Array.isArray(build.deps)) fail(`build ${build.name}: deps must be a list`);
+  for (const dep of build.deps) {
+    const fromCrate = typeof dep.crate === 'string' && /^[\w-]+$/.test(dep.crate) && /^[\w.+-]+$/.test(dep.version ?? '');
+    const fromGit = /^[\w.-]+\/[\w.-]+$/.test(dep.repo ?? '') && /^[0-9a-f]{40}$/.test(dep.sha ?? '') && typeof dep.crates === 'object';
+    if (!fromCrate && !fromGit) fail(`build ${build.name}: a dep needs {crate, version} or {repo, sha (40 hex), crates}`);
+    for (const p of dep.patches ?? []) {
+      if (!patchFile(p.file)) fail(`build ${build.name}: dep patch ${p.file} must be a file under patches/`);
+      if (p.dir !== undefined && !/^[\w./-]*$/.test(p.dir)) fail(`build ${build.name}: bad patch dir ${p.dir}`);
+    }
+    for (const [crate, dir] of Object.entries(dep.crates ?? {})) {
+      if (!/^[\w-]+$/.test(crate) || !/^[\w./-]+$/.test(dir) || dir.includes('..')) fail(`build ${build.name}: bad crate path ${crate}=${dir}`);
+    }
+  }
   // A sha, a short sha or a branch name. Without one, the current head of the PR.
   const commit = build.sha
     ? await github(`repos/${build.repo}/commits/${encodeURIComponent(build.sha)}`)
@@ -60,6 +76,11 @@ for (const raw of parseList('builds', process.env.INPUT_BUILDS)) {
   build.sha = commit.sha;
   build.patchSha256 = build.patch ? crypto.createHash('sha256').update(fs.readFileSync(build.patch)).digest('hex') : null;
   build.key = `${build.sha}-${build.patchSha256 ? build.patchSha256.slice(0, 16) : 'nopatch'}-${recipe}`;
+  if (build.deps.length) {
+    const hash = crypto.createHash('sha256').update(JSON.stringify(build.deps));
+    for (const dep of build.deps) for (const p of dep.patches ?? []) hash.update(fs.readFileSync(p.file));
+    build.key += `-deps-${hash.digest('hex').slice(0, 16)}`;
+  }
   builds.push(build);
 }
 
