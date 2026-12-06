@@ -15,4 +15,8 @@ run('git', ['checkout', '-q', 'FETCH_HEAD'], { cwd: dir });
 run('git', ['apply', path.resolve(BENCHMARKS.patch)], { cwd: dir });
 // No install scripts: nothing the cases run needs them.
 run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: dir });
+// react-dashboard does not commit its sources; its generator writes them (deterministic).
+run(process.execPath, [path.join('benches', 'react-dashboard', 'generate.mjs')], { cwd: dir });
+const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'benches', 'react-dashboard', 'src', 'generated', 'manifest.json'), 'utf8'));
+if (manifest.runtimeModules !== 24122) console.log(`::warning::react-dashboard has ${manifest.runtimeModules} generated modules, the local suite has 24122`);
 console.log(`fixtures ready in ${dir}`);
