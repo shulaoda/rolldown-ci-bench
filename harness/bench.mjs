@@ -85,11 +85,22 @@ for (const v of plan.variants) {
 
 const skippedVariants = [];
 const variants = plan.variants.filter((v) => {
-  if (pkgDirs[v.name]) return true;
-  skippedVariants.push({ name: v.name, reason: `build ${v.build} is missing on this runner` });
+  if (!pkgDirs[v.name]) skippedVariants.push({ name: v.name, reason: `build ${v.build} is missing on this runner` });
+  else if ((v.cpus || v.cpuQuota) && process.platform !== 'linux') skippedVariants.push({ name: v.name, reason: 'CPU limits work on Linux only' });
+  else return true;
   return false;
 });
 if (variants.length === 0) throw new Error('no build is installed, nothing to run');
+
+// CPU limits (Linux): `cpus` pins a variant's runs to those CPUs, like `taskset -c`; `cpuQuota` runs
+// them in a cgroup v2 with that CPU quota (harness/cgroup.sh). rtime.py applies both before node starts.
+const limitEnv = (v) => ({
+  ...(v.cpus && { RTIME_CPUS: v.cpus }),
+  ...(v.cpuQuota && { RTIME_CGROUP: `/sys/fs/cgroup/rcb/q${v.cpuQuota}` }),
+});
+const limited = variants.filter((v) => v.cpus || v.cpuQuota);
+const quotas = [...new Set(limited.map((v) => v.cpuQuota).filter(Boolean))];
+if (quotas.length) run('sudo', ['sh', path.resolve('harness', 'cgroup.sh'), String(process.pid), String(os.userInfo().uid), ...quotas.map(String)]);
 
 const result = {
   version: 2,
@@ -114,6 +125,47 @@ const result = {
   elapsedSeconds: 0,
 };
 console.log(JSON.stringify(result.runner, null, 2));
+
+// What a limited run sees: the CPU count of nproc, Node and Rust (rolldown sizes its pools from
+// Rust's available_parallelism), and the CPU time per wall time of 4 busy threads for 1 s.
+const limitLines = [];
+if (limited.length) {
+  const src = path.join(work, 'cpu-probe.rs');
+  const bin = path.join(work, 'cpu-probe');
+  fs.writeFileSync(
+    src,
+    `use std::time::{Duration, Instant};
+fn main() {
+  println!("{}", std::thread::available_parallelism().map_or(0, |n| n.get()));
+  let end = Instant::now() + Duration::from_secs(1);
+  let busy: Vec<_> = (0..4).map(|_| std::thread::spawn(move || while Instant::now() < end { std::hint::spin_loop() })).collect();
+  busy.into_iter().for_each(|t| t.join().unwrap());
+}
+`,
+  );
+  const hasRust = run('rustc', ['-O', src, '-o', bin], { capture: true, allowFail: true }) !== null;
+  const probe = (v, cmd) => {
+    const usageFile = path.join(work, 'probe-usage.json');
+    const out = spawnSync(python, [rtime, usageFile, ...cmd], { env: { ...process.env, ...limitEnv(v) }, encoding: 'utf8' });
+    const usage = out.status === 0 && fs.existsSync(usageFile) ? readJson(usageFile) : null;
+    return { text: out.status === 0 && usage?.code === 0 ? out.stdout.trim() : `failed: ${(out.stderr ?? '').trim().slice(-200)}`, usage };
+  };
+  result.limits = {};
+  limitLines.push('', '### CPU limits: what a run sees', '', '| variant | limit | nproc | Node availableParallelism | Rust available_parallelism | 4 busy threads: CPU / wall |', '|---|---|---|---|---|---|');
+  for (const v of [{ name: '(no limit)', env: {} }, ...limited]) {
+    const rust = hasRust ? probe(v, [bin]) : { text: 'no rustc', usage: null };
+    const info = {
+      limit: v.cpus ? `CPUs ${v.cpus}` : v.cpuQuota ? `quota ${v.cpuQuota} CPUs` : 'none',
+      nproc: probe(v, ['nproc']).text,
+      node: probe(v, [process.execPath, '-p', 'require("os").availableParallelism()']).text,
+      rust: rust.text,
+      busy: rust.usage?.code === 0 ? Number(((rust.usage.user + rust.usage.sys) / rust.usage.wall).toFixed(2)) : null,
+    };
+    result.limits[v.name] = info;
+    limitLines.push(`| ${v.name} | ${info.limit} | ${info.nproc} | ${info.node} | ${info.rust} | ${info.busy ?? '-'} |`);
+  }
+  console.log(limitLines.join('\n'));
+}
 
 // Hash of every output file, by path relative to the output directory.
 function hashDir(dir) {
@@ -148,7 +200,7 @@ function runOnce(name, variant, round, kind) {
   const start = Math.round((Date.now() - started) / 100) / 10; // seconds since the bench started
   const child = spawnSync(python, [rtime, usageFile, process.execPath, ...cmd.args], {
     cwd: benchDir,
-    env: { ...process.env, BENCH: cmd.bench, PKG: pkgDir, ...variant.env },
+    env: { ...process.env, BENCH: cmd.bench, PKG: pkgDir, ...variant.env, ...limitEnv(variant) },
     stdio: ['ignore', fd, fd],
   });
   fs.closeSync(fd);
@@ -253,7 +305,7 @@ for (const name of PROBE_CASES) {
 writeJson(path.join(outDir, 'results.json'), result);
 console.log(probeLines.join('\n'));
 
-fs.writeFileSync(path.join(outDir, 'results.md'), `${reportOne(result)}\n${probeLines.join('\n')}\n`);
+fs.writeFileSync(path.join(outDir, 'results.md'), `${reportOne(result)}\n${[...limitLines, ...probeLines].join('\n')}\n`);
 const failed = Object.values(result.cases).some((c) => Object.values(c.failures).some((count) => count > 0));
 if (failed || skippedVariants.length) {
   console.log('::error::some runs failed or some variants were skipped, see the summary');

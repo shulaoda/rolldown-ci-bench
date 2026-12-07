@@ -65,7 +65,15 @@ for (const raw of parseList('builds', process.env.INPUT_BUILDS)) {
 
 const variantInput = (process.env.INPUT_VARIANTS ?? '').trim();
 const variants = variantInput
-  ? parseList('variants', variantInput).map((raw) => ({ name: raw.name, build: raw.build ?? raw.name, env: raw.env ?? {} }))
+  ? parseList('variants', variantInput).map((raw) => ({
+      name: raw.name,
+      build: raw.build ?? raw.name,
+      env: raw.env ?? {},
+      // Linux only. cpus: run the build on these CPUs only, like `taskset -c` ("0-1" or "0,2").
+      // cpuQuota: run it in a cgroup v2 with a CPU quota of this many CPUs (`cpu.max`).
+      ...(raw.cpus != null && { cpus: raw.cpus }),
+      ...(raw.cpuQuota != null && { cpuQuota: raw.cpuQuota }),
+    }))
   : builds.map((b) => ({ name: b.name, build: b.name, env: {} }));
 // A/A control: the baseline again, from a second install of the same build. It shows any bias of
 // the setup (install, order, runner) that would look like a change.
@@ -77,6 +85,8 @@ for (const v of variants) {
   if (variants.filter((x) => x.name === v.name).length > 1) fail(`variant name ${v.name} is used twice`);
   if (!builds.some((b) => b.name === v.build)) fail(`variant ${v.name}: no build named ${v.build}`);
   if (typeof v.env !== 'object' || Object.values(v.env).some((x) => typeof x !== 'string')) fail(`variant ${v.name}: env values must be strings`);
+  if (v.cpus != null && !/^\d+(-\d+)?(,\d+(-\d+)?)*$/.test(v.cpus)) fail(`variant ${v.name}: cpus must look like "0-1" or "0,2"`);
+  if (v.cpuQuota != null && !(Number.isInteger(v.cpuQuota) && v.cpuQuota >= 1 && v.cpuQuota <= 64)) fail(`variant ${v.name}: cpuQuota must be a whole number of CPUs`);
 }
 
 const caseInput = (process.env.INPUT_CASES ?? 'all').trim();
@@ -111,7 +121,7 @@ if (process.env.GITHUB_STEP_SUMMARY) {
     '|---|---|---|',
     ...builds.map((b) => `| ${b.name} | ${b.repo}@${b.sha.slice(0, 10)} (${b.ref}) | ${b.patch ?? ''} |`),
     '',
-    `Variants (the first is the baseline): ${variants.map((v) => `${v.name}${v.aa ? ' (A/A control, second install)' : ''} = ${v.build}${Object.keys(v.env).length ? ` + ${Object.entries(v.env).map(([k, x]) => `${k}=${x}`).join(' ')}` : ''}`).join(', ')}`,
+    `Variants (the first is the baseline): ${variants.map((v) => `${v.name}${v.aa ? ' (A/A control, second install)' : ''} = ${v.build}${Object.keys(v.env).length ? ` + ${Object.entries(v.env).map(([k, x]) => `${k}=${x}`).join(' ')}` : ''}${v.cpus ? ` on CPUs ${v.cpus}` : ''}${v.cpuQuota ? ` in a ${v.cpuQuota}-CPU cgroup quota` : ''}`).join(', ')}`,
     '',
     `Cases: ${cases.length} (${cases.join(', ')}). Rounds: ${rounds}${roundsInput[2] ? ' (balanced)' : ''}. Runners: ${os.join(', ')}. Build recipe: ${recipe}.`,
     '',

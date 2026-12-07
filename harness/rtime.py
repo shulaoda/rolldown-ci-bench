@@ -4,6 +4,9 @@
 # GetProcessTimes for CPU and PeakWorkingSetSize for memory.
 # With RTIME_THREADS set (probe runs only, never timed ones), a second thread counts the child's
 # threads every 5 ms, in total and those named rolldown-io*, and adds them as `threads`.
+# Linux only: RTIME_CPUS ("0-1" or "0,2") pins the child to those CPUs, like `taskset -c`, and
+# RTIME_CGROUP moves it into that cgroup, both before it starts, so it sizes its thread pools under
+# the limit.
 import json
 import os
 import subprocess
@@ -71,6 +74,22 @@ def sample_threads(pid, start, stop, series):
         stop.wait(0.005)
 
 
+def cpu_set(text):
+    cpus = set()
+    for part in text.split(','):
+        first, _, last = part.partition('-')
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def limit_child():
+    if os.environ.get('RTIME_CPUS'):
+        os.sched_setaffinity(0, cpu_set(os.environ['RTIME_CPUS']))
+    if os.environ.get('RTIME_CGROUP'):
+        with open(os.path.join(os.environ['RTIME_CGROUP'], 'cgroup.procs'), 'w') as f:
+            f.write('0')  # 0: the writing process
+
+
 def windows_usage(handle):
     import ctypes
     from ctypes import wintypes
@@ -102,7 +121,8 @@ def windows_usage(handle):
 def main():
     out, cmd = sys.argv[1], sys.argv[2:]
     start = time.perf_counter()
-    proc = subprocess.Popen(cmd)
+    limited = os.name != 'nt' and (os.environ.get('RTIME_CPUS') or os.environ.get('RTIME_CGROUP'))
+    proc = subprocess.Popen(cmd, preexec_fn=limit_child if limited else None)
     series, stop = [], threading.Event()
     if os.environ.get('RTIME_THREADS'):
         sampler = threading.Thread(target=sample_threads, args=(proc.pid, start, stop, series), daemon=True)
