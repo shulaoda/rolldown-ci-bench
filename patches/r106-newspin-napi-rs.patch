@@ -1,0 +1,209 @@
+diff --git a/crates/async-runtime/src/async_runtime.rs b/crates/async-runtime/src/async_runtime.rs
+index f60a2e4..6ba4f9e 100644
+--- a/crates/async-runtime/src/async_runtime.rs
++++ b/crates/async-runtime/src/async_runtime.rs
+@@ -338,6 +338,24 @@ const DRAIN_SPIN_DIVISOR: u32 = 10;
+ #[cfg(napi_runtime_os_threads)]
+ const MAX_DRAIN_SPIN: Duration = Duration::from_micros(100);
+ 
++/// The idle spin pays only when work usually comes before it ends: then the
++/// pusher (the JS thread with a hook result, a file reader) needs no wake and
++/// the spinner no park. When work usually comes later, as with slow file reads,
++/// every spin is CPU spent for nothing. So the executor keeps the share of
++/// recent spins that found work, `spin_hit_rate`: an average with weight 1/8,
++/// in units of 1/[`SPIN_HIT_RATE_ONE`]. A drainer spins only while that share
++/// is at least half; otherwise it parks at once, as it does when another
++/// drainer is already spinning. Every [`SPIN_PROBE_INTERVAL`]-th skipped spin
++/// runs anyway, so the share can rise again when work comes sooner.
++#[cfg(napi_runtime_os_threads)]
++const SPIN_HIT_RATE_ONE: u32 = 1 << 10;
++#[cfg(napi_runtime_os_threads)]
++const SPIN_HIT_RATE_SHIFT: u32 = 3;
++#[cfg(napi_runtime_os_threads)]
++const SPIN_MIN_HIT_RATE: u32 = SPIN_HIT_RATE_ONE / 2;
++#[cfg(napi_runtime_os_threads)]
++const SPIN_PROBE_INTERVAL: u32 = 8;
++
+ /// Ceiling on the frame residence bound so an absurd [`DRAIN_LINGER_ENV`]
+ /// value cannot arm a deadline beyond the platform's representable range.
+ #[cfg(napi_runtime_os_threads)]
+@@ -5727,6 +5745,12 @@ struct MultiThreadExecutor {
+   in_flight: AtomicUsize,
+   // Set while one idle drainer spins in `spin_for_work`.
+   spinning: AtomicBool,
++  // Share of recent spins that found work (see `SPIN_HIT_RATE_ONE`). Only the
++  // drainer that holds `spinning` writes it.
++  spin_hit_rate: AtomicU32,
++  // Spins skipped because `spin_hit_rate` was low; every
++  // `SPIN_PROBE_INTERVAL`-th one spins anyway.
++  spin_skips: AtomicU32,
+   active_blocking: AtomicUsize,
+   // Guards the idle-waiter count. `finish_draining` runs once per drain batch
+   // -- i.e. per task whenever the drainer catches the producer -- and used to
+@@ -5938,6 +5962,8 @@ impl MultiThreadExecutor {
+       active_drainers: AtomicUsize::new(0),
+       in_flight: AtomicUsize::new(0),
+       spinning: AtomicBool::new(false),
++      spin_hit_rate: AtomicU32::new(SPIN_HIT_RATE_ONE),
++      spin_skips: AtomicU32::new(0),
+       active_blocking: AtomicUsize::new(0),
+       scheduler_idle_lock: Mutex::new(0),
+       scheduler_idle: Condvar::new(),
+@@ -6410,9 +6436,12 @@ impl MultiThreadExecutor {
+   /// One idle drainer at a time watches the queue for `budget` before it
+   /// lingers, counted in `in_flight`, so a push from another thread (the JS
+   /// thread, a file reader) needs no wake syscall. Returns `true` when work
+-  /// arrived.
++  /// arrived. It does not spin while recent spins mostly found nothing (see
++  /// [`SPIN_HIT_RATE_ONE`]); the caller then parks at once, which is always
++  /// correct: the spin only saves a wake that the park path would get.
+   fn spin_for_work(self: &Arc<Self>, budget: Duration) -> bool {
+     if budget.is_zero()
++      || !self.spin_likely_to_find_work()
+       || self
+         .spinning
+         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+@@ -6435,6 +6464,15 @@ impl MultiThreadExecutor {
+         break;
+       }
+     }
++    // Under `spinning`, so spins update the share one at a time.
++    let rate = self.spin_hit_rate.load(Ordering::Relaxed);
++    let rate = rate - (rate >> SPIN_HIT_RATE_SHIFT)
++      + if found {
++        SPIN_HIT_RATE_ONE >> SPIN_HIT_RATE_SHIFT
++      } else {
++        0
++      };
++    self.spin_hit_rate.store(rate, Ordering::Relaxed);
+     self.spinning.store(false, Ordering::Release);
+     // A push that saw this count skipped its wake: decrement, then look again
+     // (`resolve_wake_in_flight`), and wake the next driver if more is queued.
+@@ -6442,6 +6480,12 @@ impl MultiThreadExecutor {
+     found || self.has_queued_runnable()
+   }
+ 
++  fn spin_likely_to_find_work(&self) -> bool {
++    self.spin_hit_rate.load(Ordering::Relaxed) >= SPIN_MIN_HIT_RATE
++      || self.spin_skips.fetch_add(1, Ordering::Relaxed) % SPIN_PROBE_INTERVAL
++        == SPIN_PROBE_INTERVAL - 1
++  }
++
+   fn take_counted_wake(self: &Arc<Self>, parker: &DriverParker) {
+     if parker.counted.swap(false, Ordering::SeqCst) {
+       self.resolve_wake_in_flight();
+@@ -22370,6 +22414,114 @@ mod tests {
+     }
+   }
+ 
++  #[cfg(napi_runtime_os_threads)]
++  #[test]
++  fn idle_spin_stops_after_misses_and_probes_back() {
++    let options = RuntimeOptions {
++      flavor: RuntimeFlavor::MultiThread,
++      worker_threads: 2,
++      max_blocking_tasks: 2,
++      thread_name_prefix: "spin-rate".to_string(),
++      park_deadline: None,
++      drain_linger: DEFAULT_DRAIN_LINGER,
++      async_lanes: None,
++    };
++    let executor =
++      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
++    // No drainer may start: the queued runnable below must stay for the spins.
++    executor
++      .active_drainers
++      .store(executor.max_drainers, Ordering::SeqCst);
++    assert_eq!(
++      executor.spin_hit_rate.load(Ordering::Relaxed),
++      SPIN_HIT_RATE_ONE
++    );
++
++    // Six spins that find nothing bring the share under one half.
++    for _ in 0..6 {
++      assert!(!executor.spin_for_work(Duration::from_micros(20)));
++    }
++    let low = executor.spin_hit_rate.load(Ordering::Relaxed);
++    assert!(low < SPIN_MIN_HIT_RATE, "share {low}");
++
++    // Now drainers do not spin: queued work is not seen here (the caller's
++    // park re-check sees it), and nobody is counted in `in_flight`, so every
++    // push still wakes a parked drainer.
++    let (runnable, task) = async_task::spawn(async {}, |_| {});
++    task.detach();
++    executor.injector.push(runnable);
++    for _ in 0..SPIN_PROBE_INTERVAL - 1 {
++      assert!(!executor.spin_for_work(Duration::from_millis(10)));
++      assert_eq!(executor.in_flight.load(Ordering::SeqCst), 0);
++      assert!(!executor.spinning.load(Ordering::SeqCst));
++    }
++    assert_eq!(executor.spin_hit_rate.load(Ordering::Relaxed), low);
++
++    // Every `SPIN_PROBE_INTERVAL`-th idle drainer spins anyway. This one finds
++    // the work, and the share is back over one half: the next one spins.
++    assert!(executor.spin_for_work(Duration::from_millis(10)));
++    assert!(executor.spin_hit_rate.load(Ordering::Relaxed) >= SPIN_MIN_HIT_RATE);
++    assert!(executor.spin_for_work(Duration::from_millis(10)));
++    assert_eq!(executor.in_flight.load(Ordering::SeqCst), 0);
++    while let Some(runnable) = executor.steal_one() {
++      runnable.run();
++    }
++  }
++
++  #[cfg(napi_runtime_os_threads)]
++  #[test]
++  fn work_from_another_thread_runs_while_idle_spin_is_off() {
++    // With the spin off, idle drainers go straight to the linger park, so
++    // every push from a foreign thread must wake one (or start a drainer).
++    // Bursts and gaps longer than the spin cover both the woken-lingerer and
++    // the new-drainer paths.
++    for round in 0..3 {
++      let options = RuntimeOptions {
++        flavor: RuntimeFlavor::MultiThread,
++        worker_threads: 2,
++        max_blocking_tasks: 1,
++        thread_name_prefix: format!("spin-off-{round}"),
++        park_deadline: None,
++        drain_linger: DEFAULT_DRAIN_LINGER,
++        async_lanes: None,
++      };
++      let executor =
++        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
++      executor.spin_hit_rate.store(0, Ordering::Relaxed);
++      let done = Arc::new(AtomicUsize::new(0));
++      let total = 400;
++      let producer_executor = Arc::clone(&executor);
++      let producer_done = Arc::clone(&done);
++      let producer = std::thread::spawn(move || {
++        for i in 0..total {
++          // Keep the spin off; only probes spin.
++          producer_executor.spin_hit_rate.store(0, Ordering::Relaxed);
++          let scheduler = Arc::clone(&producer_executor);
++          let counter = Arc::clone(&producer_done);
++          let (runnable, task) = async_task::spawn(
++            async move {
++              counter.fetch_add(1, Ordering::SeqCst);
++            },
++            move |r| scheduler.schedule(r),
++          );
++          producer_executor.schedule(runnable);
++          task.detach();
++          // Gaps of 0, 20, 200 and 700 us: inside and past the spin, and past
++          // the 500 us linger, so drainers also exit and restart.
++          let gap = [0, 20, 200, 700][i % 4];
++          let until = Instant::now() + Duration::from_micros(gap);
++          while Instant::now() < until {
++            std::hint::spin_loop();
++          }
++        }
++      });
++      producer.join().unwrap();
++      wait_until("every runnable to run with the idle spin off", || {
++        done.load(Ordering::SeqCst) == total
++      });
++    }
++  }
++
+   #[test]
+   fn current_thread_shutdown_leaves_the_queued_gauge_at_zero() {
+     // Shutdown takes queued runnables off the gauge. Without the
