@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 
 import { ALL_CASES, setOutput, writeJson } from './common.mjs';
+import { EXTRA_CASES } from './extra-cases.mjs';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9.-]*$/; // no `_`: artifact names use `__` as a separator
 const fail = (message) => {
@@ -91,7 +92,7 @@ for (const v of variants) {
 
 const caseInput = (process.env.INPUT_CASES ?? 'all').trim();
 const cases = caseInput === 'all' || caseInput === '' ? ALL_CASES : caseInput.split(',').map((c) => c.trim()).filter(Boolean);
-for (const c of cases) if (!ALL_CASES.includes(c)) fail(`unknown case ${c}. Known: ${ALL_CASES.join(', ')}`);
+for (const c of cases) if (!ALL_CASES.includes(c) && !EXTRA_CASES.includes(c)) fail(`unknown case ${c}. Known: ${[...ALL_CASES, ...EXTRA_CASES].join(', ')}`);
 
 // "12", "balanced" or "12 balanced". Balanced rounds up to a full Williams period (the variant
 // count, twice that when it is odd), so every variant sits in every slot and follows every other

@@ -9,7 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { BENCHMARKS, bindingFileName, caseCommand, isWin, readJson, run, writeJson } from './common.mjs';
+import { BENCHMARKS, bindingFileName, caseCommand as baseCaseCommand, isWin, readJson, run, writeJson } from './common.mjs';
+import { extraCaseCommand } from './extra-cases.mjs';
 import { runnerInfo } from './machine.mjs';
 import { reportOne } from './report.mjs';
 
@@ -29,6 +30,7 @@ const hookUrl = pathToFileURL(path.resolve('harness', 'hook.mjs')).href;
 const rtime = path.resolve('harness', 'rtime.py');
 const python = isWin ? 'python' : 'python3';
 const started = Date.now();
+const caseCommand = (name, pkgDir, hook) => extraCaseCommand(name, hook) ?? baseCaseCommand(name, pkgDir, hook);
 fs.mkdirSync(logDir, { recursive: true });
 
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
@@ -282,8 +284,9 @@ for (let round = 1; round <= plan.rounds; round++) {
 // 3. Thread probe, not timed: each variant runs the probe cases twice more while rtime.py counts the
 // threads of the build process every 5 ms. A reader pool that knows ROLLDOWN_TEST_IO_STATS also logs
 // its reader starts, growth and exits.
-const PROBE_CASES = ['react-10000', 'react-dashboard', 'vite:react-dashboard'].filter((c) => plan.cases.includes(c));
-const probeEnv = { RTIME_THREADS: '1', ROLLDOWN_TEST_IO_STATS: '1' };
+// r106: every case is probed, and a runtime that knows NAPI_RUNTIME_SPIN_STATS prints its idle spin counts.
+const PROBE_CASES = plan.cases;
+const probeEnv = { RTIME_THREADS: '1', ROLLDOWN_TEST_IO_STATS: '1', NAPI_RUNTIME_SPIN_STATS: '1' };
 result.threads = {};
 const probeLines = ['', '### Threads seen during the build (probe runs, not timed)', '', '| case | variant | threads max | rolldown-io max | reader starts | grow events | reader exits |', '|---|---|---|---|---|---|---|'];
 for (const name of PROBE_CASES) {
