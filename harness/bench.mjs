@@ -227,7 +227,33 @@ for (let round = 1; round <= plan.rounds; round++) {
   console.log(`round ${round}/${plan.rounds} took ${Math.round(roundSeconds)} s`);
 }
 
-fs.writeFileSync(path.join(outDir, 'results.md'), `${reportOne(result)}\n`);
+// 3. Thread probe, not timed: each variant runs the probe cases twice more while rtime.py counts the
+// threads of the build process every 5 ms. A reader pool that knows ROLLDOWN_TEST_IO_STATS also logs
+// its reader starts, growth and exits.
+const PROBE_CASES = ['react-10000', 'react-dashboard', 'vite:react-dashboard'].filter((c) => plan.cases.includes(c));
+const probeEnv = { RTIME_THREADS: '1', ROLLDOWN_TEST_IO_STATS: '1' };
+result.threads = {};
+const probeLines = ['', '### Threads seen during the build (probe runs, not timed)', '', '| case | variant | threads max | rolldown-io max | reader starts | grow events | reader exits |', '|---|---|---|---|---|---|---|'];
+for (const name of PROBE_CASES) {
+  result.threads[name] = {};
+  for (const v of variants.filter((x) => !x.aa && !dead.has(key(name, x)))) {
+    const runs = [];
+    for (let i = 0; i < 2; i++) {
+      const sample = runOnce(name, { ...v, env: { ...v.env, ...probeEnv } }, 0, 'probe');
+      const io = fs.readFileSync(path.join(work, 'last.log'), 'utf8').split('\n').filter((line) => line.startsWith('rolldown-io: '));
+      runs.push({ wall: sample.wall, code: sample.code, series: sample.threads ?? [], io });
+    }
+    result.threads[name][v.name] = runs;
+    const col = (f) => runs.map(f).join(' / ');
+    const max = (r, k) => Math.max(0, ...r.series.map((x) => x[k]));
+    const count = (r, text) => r.io.filter((line) => line.includes(text)).length;
+    probeLines.push(`| ${name} | ${v.name} | ${col((r) => max(r, 1))} | ${col((r) => max(r, 2))} | ${col((r) => count(r, 'start reader'))} | ${col((r) => count(r, 'grow to'))} | ${col((r) => count(r, 'exits'))} |`);
+  }
+}
+writeJson(path.join(outDir, 'results.json'), result);
+console.log(probeLines.join('\n'));
+
+fs.writeFileSync(path.join(outDir, 'results.md'), `${reportOne(result)}\n${probeLines.join('\n')}\n`);
 const failed = Object.values(result.cases).some((c) => Object.values(c.failures).some((count) => count > 0));
 if (failed || skippedVariants.length) {
   console.log('::error::some runs failed or some variants were skipped, see the summary');

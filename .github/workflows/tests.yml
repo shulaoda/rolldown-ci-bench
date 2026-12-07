@@ -1,0 +1,151 @@
+name: Tests
+run-name: ${{ inputs.title || 'Tests' }}
+
+# Builds one rolldown commit (plus an optional patch from patches/) with its debug native binding,
+# like `just build-rolldown` in rolldown's CI, then runs `cargo test -p rolldown_utils` several
+# times and the node suites test:main and test:watcher. The summary shows the counts per suite.
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: Name of this run in the Actions list
+        required: false
+        default: ''
+      repo:
+        description: Repository to fetch
+        required: false
+        default: rolldown/rolldown
+      sha:
+        description: Full commit sha
+        required: true
+      pr:
+        description: PR number to fetch when the sha is not on a branch
+        required: false
+        default: ''
+      patch:
+        description: A file under patches/ in this repo, applied with git apply
+        required: false
+        default: ''
+      utils-runs:
+        description: How many times to run cargo test -p rolldown_utils
+        required: false
+        default: '5'
+      os:
+        description: JSON list of runner labels
+        required: false
+        default: '["ubuntu-24.04","ubuntu-24.04-arm","windows-2025"]'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      RUST_BACKTRACE: '1'
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+      - name: Fetch rolldown
+        shell: bash
+        env:
+          REPO: ${{ inputs.repo }}
+          SHA: ${{ inputs.sha }}
+          PR: ${{ inputs.pr }}
+          PATCH: ${{ inputs.patch }}
+        run: |
+          if [ -n "$PATCH" ]; then
+            case "$PATCH" in patches/*) ;; *) echo "patch must be under patches/"; exit 1 ;; esac
+            cp "ci/$PATCH" "$RUNNER_TEMP/build.patch"
+          fi
+          rm -rf ci
+          git init -q .
+          git remote add origin "https://github.com/$REPO.git"
+          if ! git fetch -q --depth 1 origin "$SHA"; then
+            [ -n "$PR" ] || exit 1
+            git fetch -q origin "pull/$PR/head"
+          fi
+          git checkout -q --detach "$SHA"
+          if [ -n "$PATCH" ]; then git apply --whitespace=nowarn "$RUNNER_TEMP/build.patch"; fi
+          git log -1 --format='%H %s'
+          git status --short
+      # Like rolldown's CI: a Dev Drive for the Rust and pnpm homes and the target dir.
+      - if: runner.os == 'Windows'
+        uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
+        with:
+          drive-size: 24GB
+          drive-format: ReFS
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}/.cargo
+            RUSTUP_HOME,{{ DEV_DRIVE }}/.rustup
+            PNPM_HOME,{{ DEV_DRIVE }}/.pnpm
+      - uses: oxc-project/setup-rust@12a52e3caf7bac9d8b9ca550a82c425ed6343aee # v1.0.18
+        with:
+          tools: just
+          cache-key: rcb-tests
+          save-cache: false
+          target-dir: ${{ runner.os == 'Windows' && format('{0}/target', env.DEV_DRIVE) || '' }}
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          version: '1.9.0'
+          node-version: 24
+          cache: true
+      - id: build
+        name: Build rolldown with the debug native binding
+        run: just build-rolldown
+      - name: Build `@rolldown/test-dev-server`
+        run: vp run --filter '@rolldown/test-dev-server' build
+      - name: cargo test -p rolldown_utils
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          RUNS: ${{ inputs.utils-runs }}
+        run: |
+          mkdir -p logs
+          for i in $(seq 1 "$RUNS"); do
+            if cargo test -p rolldown_utils 2>&1 | tee "logs/utils-$i.log"; then status=pass; else status=FAIL; fi
+            echo "run $i: $status, $(grep -E '^test result:' "logs/utils-$i.log" | sed -E 's/^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed.*/\2 passed, \3 failed/' | paste -sd '+' -)" >> logs/summary.txt
+          done
+      - name: test:main
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          mkdir -p logs
+          if vp run --filter rolldown-tests test:main 2>&1 | tee logs/test-main.log; then status=pass; else status=FAIL; fi
+          echo "test:main: $status, $(sed -E 's/\x1b\[[0-9;]*m//g' logs/test-main.log | grep -E '^ +(Test Files|Tests) ' | sed -E 's/ +/ /g' | paste -sd ';' -)" >> logs/summary.txt
+      - name: test:watcher
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          mkdir -p logs
+          if vp run --filter rolldown-tests test:watcher 2>&1 | tee logs/test-watcher.log; then status=pass; else status=FAIL; fi
+          echo "test:watcher: $status, $(sed -E 's/\x1b\[[0-9;]*m//g' logs/test-watcher.log | grep -E '^ +(Test Files|Tests) ' | sed -E 's/ +/ /g' | paste -sd ';' -)" >> logs/summary.txt
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### ${{ matrix.os }}"
+            echo
+            echo '```'
+            cat logs/summary.txt 2>/dev/null || echo "no tests ran"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat logs/summary.txt 2>/dev/null
+          ! grep -q FAIL logs/summary.txt 2>/dev/null
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests__${{ matrix.os }}
+          path: logs
+          retention-days: 30
+          if-no-files-found: warn
