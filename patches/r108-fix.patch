@@ -4700,10 +4700,10 @@ index 0000000..80f26bb
 +}
 diff --git b/vendor-rt/napi-async-runtime/src/async_runtime.rs b/vendor-rt/napi-async-runtime/src/async_runtime.rs
 new file mode 100644
-index 0000000..d485bf4
+index 0000000..6131182
 --- /dev/null
 +++ b/vendor-rt/napi-async-runtime/src/async_runtime.rs
-@@ -0,0 +1,39252 @@
+@@ -0,0 +1,39273 @@
 +//! Shared async/CPU/blocking scheduler.
 +//! See the implementation notes in this crate's README.
 +
@@ -6872,10 +6872,17 @@ index 0000000..d485bf4
 +    match inner {
 +      JoinHandleInner::Task {
 +        task,
-+        awaiter: _,
++        awaiter,
 +        #[cfg(napi_runtime_os_threads)]
 +        dependency,
 +      } => {
++        // A handle that never waited registered no waiter and propagated no
++        // dependency: it detaches without the dependency lock, as a host's JS
++        // thread does right after it spawns.
++        if awaiter.is_none() {
++          task.detach();
++          return;
++        }
 +        #[cfg(napi_runtime_os_threads)]
 +        let current_dependencies = dependency.snapshot_all_live();
 +        #[cfg(napi_runtime_os_threads)]
@@ -30438,9 +30445,11 @@ index 0000000..d485bf4
 +      futures::future::pending::<Result<ContainedTaskOutput<()>, JoinError>>(),
 +      |_| {},
 +    );
++    // Only a handle's own pending poll registers the waiter, and that poll
++    // keeps the handle's awaiter.
 +    drop(JoinHandle(JoinHandleInner::Task {
 +      task: task.fallible(),
-+      awaiter: None,
++      awaiter: Some(PanicContainedWakerCache::new(Waker::noop())),
 +      dependency: Arc::clone(&dependency),
 +    }));
 +    assert!(
@@ -43940,6 +43949,7 @@ index 0000000..d485bf4
 +        // Let every drainer stop lingering.
 +        std::thread::sleep(Duration::from_millis(5));
 +      }
++      let (detached_tx, detached_rx) = std::sync::mpsc::channel();
 +      let (task, blocking) = {
 +        let _scope = must_not_wait::enter();
 +        let task = controller
@@ -43948,10 +43958,21 @@ index 0000000..d485bf4
 +        let blocking = controller
 +          .try_spawn_blocking(move || round + 1000)
 +          .unwrap_or_else(|_| panic!("spawn_blocking rejected"));
++        // Spawned and detached at once, as napi's async exports do.
++        controller
++          .try_spawn(async move {
++            detached_tx.send(round).unwrap();
++          })
++          .unwrap_or_else(|_| panic!("spawn rejected"))
++          .detach();
 +        (task, blocking)
 +      };
 +      assert_eq!(futures::executor::block_on(task).unwrap(), round);
 +      assert_eq!(futures::executor::block_on(blocking).unwrap(), round + 1000);
++      assert_eq!(
++        detached_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
++        round
++      );
 +    }
 +    controller.shutdown().unwrap();
 +  }
