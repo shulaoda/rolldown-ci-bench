@@ -92,7 +92,7 @@ jobs:
       - name: Time the compiles
         shell: bash
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           mkdir -p logs
           { echo "runner: ${{ matrix.os }}, cpus: $(node -p 'require("os").availableParallelism()'), $(node -p 'require("os").cpus()[0].model')"; echo
             echo "| step | rc | seconds | crates compiled |"; echo "|---|---|---|---|"; } > summary.md
@@ -102,7 +102,7 @@ jobs:
             s=$(date +%s.%N); "$@" > "logs/$name.log" 2>&1; rc=$?; e=$(date +%s.%N)
             n=$(grep -c ' Compiling ' "logs/$name.log" || true)
             echo "| $name | $rc | $(awk "BEGIN{printf \"%.1f\", $e - $s}") | $n |" | tee -a summary.md
-            grep -E '^test result:|Finished' "logs/$name.log" | tail -3
+            grep -E '^test result:|Finished' "logs/$name.log" | tail -3 || true
           }
           step A1-workspace-cold cargo test --workspace --exclude rolldown_binding --no-run
           step B1-binding-after-A1 cargo test -p rolldown_binding --lib --no-run
