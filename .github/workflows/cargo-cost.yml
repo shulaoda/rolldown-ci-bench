@@ -1,0 +1,123 @@
+name: Cargo test cost
+run-name: ${{ inputs.title || 'Cargo test cost' }}
+
+# r112chk: what `cargo test -p rolldown_binding --lib` adds after
+# `cargo test --workspace --exclude rolldown_binding` (rolldown's `just test-rust`).
+# A1/B1: cold target dir. Then the workspace members are cleaned (what rust-cache does
+# before it saves main's cache, so a PR starts with every dependency built and no
+# workspace crate), and A2/B2 time the same two compiles again. B3 runs the binding tests.
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: Name of this run in the Actions list
+        required: false
+        default: ''
+      repo:
+        description: Repository to fetch
+        required: false
+        default: rolldown/rolldown
+      sha:
+        description: Full commit sha
+        required: true
+      pr:
+        description: PR number to fetch when the sha is not on a branch
+        required: false
+        default: ''
+      patch:
+        description: A file under patches/ in this repo, applied with git apply
+        required: false
+        default: ''
+      os:
+        description: JSON list of runner labels
+        required: false
+        default: '["ubuntu-24.04"]'
+
+permissions:
+  contents: read
+
+jobs:
+  cost:
+    name: cost on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+      - name: Fetch rolldown
+        shell: bash
+        env:
+          REPO: ${{ inputs.repo }}
+          SHA: ${{ inputs.sha }}
+          PR: ${{ inputs.pr }}
+          PATCH: ${{ inputs.patch }}
+        run: |
+          if [ -n "$PATCH" ]; then
+            case "$PATCH" in patches/*) ;; *) echo "patch must be under patches/"; exit 1 ;; esac
+            cp "ci/$PATCH" "$RUNNER_TEMP/build.patch"
+          fi
+          rm -rf ci
+          git init -q .
+          git remote add origin "https://github.com/$REPO.git"
+          if ! git fetch -q --depth 1 origin "$SHA"; then
+            [ -n "$PR" ] || exit 1
+            git fetch -q origin "pull/$PR/head"
+          fi
+          git checkout -q --detach "$SHA"
+          if [ -n "$PATCH" ]; then
+            git apply --whitespace=nowarn "$RUNNER_TEMP/build.patch"
+            git add -A && git -c user.name=rcb -c user.email=rcb@localhost commit -qm "$PATCH"
+          fi
+          git log -2 --format='%H %s'
+      - if: runner.os == 'Windows'
+        uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
+        with:
+          drive-size: 24GB
+          drive-format: ReFS
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}/.cargo
+            RUSTUP_HOME,{{ DEV_DRIVE }}/.rustup
+      - uses: oxc-project/setup-rust@12a52e3caf7bac9d8b9ca550a82c425ed6343aee # v1.0.18
+        with:
+          cache-key: rcb-cost-${{ github.run_id }}
+          save-cache: false
+          target-dir: ${{ runner.os == 'Windows' && format('{0}/target', env.DEV_DRIVE) || '' }}
+      - name: Time the compiles
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p logs
+          { echo "runner: ${{ matrix.os }}, cpus: $(node -p 'require("os").availableParallelism()'), $(node -p 'require("os").cpus()[0].model')"; echo
+            echo "| step | rc | seconds | crates compiled |"; echo "|---|---|---|---|"; } > summary.md
+          step() {
+            local name=$1; shift
+            local s e rc n
+            s=$(date +%s.%N); "$@" > "logs/$name.log" 2>&1; rc=$?; e=$(date +%s.%N)
+            n=$(grep -c ' Compiling ' "logs/$name.log" || true)
+            echo "| $name | $rc | $(awk "BEGIN{printf \"%.1f\", $e - $s}") | $n |" | tee -a summary.md
+            grep -E '^test result:|Finished' "logs/$name.log" | tail -3
+          }
+          step A1-workspace-cold cargo test --workspace --exclude rolldown_binding --no-run
+          step B1-binding-after-A1 cargo test -p rolldown_binding --lib --no-run
+          members=$(cargo metadata --no-deps --format-version 1 | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).packages.map(p=>"-p "+p.name).join(" ")))')
+          step clean-members cargo clean $members
+          step A2-workspace-deps-warm cargo test --workspace --exclude rolldown_binding --no-run
+          step B2-binding-deps-warm cargo test -p rolldown_binding --lib --no-run
+          step B3-binding-run cargo test -p rolldown_binding --lib
+          grep ' Compiling ' logs/B2-binding-deps-warm.log | sed 's/^ *Compiling //' | awk '{print $1}' | tr '\n' ' ' > b2-crates.txt
+          { cat summary.md; echo; echo "B2 compiled: $(cat b2-crates.txt)"; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v5.0.0
+        with:
+          name: cost__${{ matrix.os }}
+          path: |
+            logs
+            summary.md
+            b2-crates.txt
