@@ -1,0 +1,1800 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 40e972993d..2b5a9308e4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1487,6 +1487,9 @@ name = "once_cell"
+ version = "1.21.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
++dependencies = [
++ "parking_lot_core 0.9.12",
++]
+ 
+ [[package]]
+ name = "oorandom"
+@@ -2589,6 +2592,7 @@ dependencies = [
+  "napi-async-runtime",
+  "napi-build",
+  "napi-derive",
++ "once_cell",
+  "oxc",
+  "oxc_minify_napi",
+  "oxc_napi",
+@@ -2597,6 +2601,7 @@ dependencies = [
+  "oxc_resolver_napi",
+  "oxc_sourcemap",
+  "oxc_transform_napi",
++ "parking_lot 0.13.0",
+  "rayon",
+  "regex",
+  "rolldown",
+@@ -2670,6 +2675,7 @@ dependencies = [
+  "oxc_resolver",
+  "oxc_sourcemap",
+  "oxc_str",
++ "parking_lot 0.13.0",
+  "percent-encoding",
+  "rolldown_ecmascript",
+  "rolldown_error",
+@@ -2835,6 +2841,7 @@ dependencies = [
+  "futures",
+  "nodejs-built-in-modules",
+  "oxc_index",
++ "parking_lot 0.13.0",
+  "rolldown_common",
+  "rolldown_devtools",
+  "rolldown_ecmascript",
+@@ -3371,6 +3378,7 @@ dependencies = [
+  "event-listener",
+  "futures",
+  "oxc_index",
++ "parking_lot 0.13.0",
+  "rolldown",
+  "rolldown_common",
+  "rolldown_error",
+diff --git a/Cargo.toml b/Cargo.toml
+index 19ec767cf9..2605d077c7 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -219,6 +219,7 @@ mime = "0.3.17"
+ nodejs-built-in-modules = "1.0.0"
+ nom = "8.0.0"
+ num-bigint = "0.5.1"
++once_cell = "1.21.4"
+ owo-colors = "4.4.0"
+ parking_lot = "0.13.0"
+ path-posix = "0.0.1"
+diff --git a/crates/rolldown/src/bundle/bundle.rs b/crates/rolldown/src/bundle/bundle.rs
+index b5d95df334..4fee9a8b5f 100644
+--- a/crates/rolldown/src/bundle/bundle.rs
++++ b/crates/rolldown/src/bundle/bundle.rs
+@@ -424,6 +424,7 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
+       // Large builds emit tens of thousands of files; writing them one at a time leaves the
+       // output stage bound by per-file syscall latency. Distinct paths are independent, so write
+       // them in parallel and report the first failure in output order to keep errors stable.
++      rolldown_utils::js_thread::assert_may_block("joining the output writer");
+       std::thread::scope(|scope| {
+         let odd =
+           scope.spawn(|| destinations.iter().skip(1).step_by(2).map(write).collect::<Vec<_>>());
+diff --git a/crates/rolldown/src/module_loader/module_loader.rs b/crates/rolldown/src/module_loader/module_loader.rs
+index 857d9e141f..1ed581a469 100644
+--- a/crates/rolldown/src/module_loader/module_loader.rs
++++ b/crates/rolldown/src/module_loader/module_loader.rs
+@@ -207,16 +207,15 @@ impl ContextLoadSender {
+   fn set(
+     plugin_driver: SharedPluginDriver,
+     tx: futures::channel::mpsc::UnboundedSender<ModuleLoaderMsg>,
+-  ) -> anyhow::Result<Self> {
+-    plugin_driver.set_context_load_modules_tx(Some(tx))?;
+-    Ok(Self(plugin_driver))
++  ) -> Self {
++    plugin_driver.set_context_load_modules_tx(Some(tx));
++    Self(plugin_driver)
+   }
+ }
+ 
+ impl Drop for ContextLoadSender {
+   fn drop(&mut self) {
+-    // It fails only when a panic poisoned the lock, and then no `this.load` can read it either.
+-    let _ = self.0.set_context_load_modules_tx(None);
++    self.0.set_context_load_modules_tx(None);
+   }
+ }
+ 
+@@ -634,7 +633,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> ModuleLoader<'a, Fs> {
+     let _context_load_sender = ContextLoadSender::set(
+       Arc::clone(&self.shared_context.plugin_driver),
+       self.shared_context.tx.clone(),
+-    )?;
++    );
+ 
+     let mut all_warnings = vec![];
+ 
+diff --git a/crates/rolldown/src/stages/scan_stage.rs b/crates/rolldown/src/stages/scan_stage.rs
+index f3ebdb6247..6ffee685d3 100644
+--- a/crates/rolldown/src/stages/scan_stage.rs
++++ b/crates/rolldown/src/stages/scan_stage.rs
+@@ -212,7 +212,7 @@ impl<Fs: FileSystem + Clone + 'static> ScanStage<Fs> {
+     self
+       .plugin_driver
+       .file_emitter
+-      .set_context_load_modules_tx(Some(module_loader.shared_context.tx.clone()))?;
++      .set_context_load_modules_tx(Some(module_loader.shared_context.tx.clone()));
+ 
+     self.plugin_driver.build_start(&self.options).await?;
+ 
+@@ -226,10 +226,11 @@ impl<Fs: FileSystem + Clone + 'static> ScanStage<Fs> {
+     if let Some(handler) = handler {
+       // The maps already sit in each module's sourcemap chain, in plugin
+       // order. Joining only makes sure they are all generated.
++      rolldown_utils::js_thread::assert_may_block("joining the sourcemap worker");
+       handler.join().expect("SourceMapGen: sourcemap worker thread panicked");
+     }
+ 
+-    self.plugin_driver.file_emitter.set_context_load_modules_tx(None)?;
++    self.plugin_driver.file_emitter.set_context_load_modules_tx(None);
+ 
+     Ok(module_loader_output.into())
+   }
+diff --git a/crates/rolldown_binding/Cargo.toml b/crates/rolldown_binding/Cargo.toml
+index 2d19bdb00b..32dc9a40a7 100644
+--- a/crates/rolldown_binding/Cargo.toml
++++ b/crates/rolldown_binding/Cargo.toml
+@@ -37,6 +37,7 @@ oxc_resolver = { workspace = true }
+ oxc_resolver_napi = { workspace = true }
+ oxc_sourcemap = { workspace = true }
+ oxc_transform_napi = { workspace = true }
++parking_lot = { workspace = true }
+ rayon = { workspace = true }
+ rolldown = { workspace = true, features = ["experimental"] }
+ rolldown_common = { workspace = true }
+@@ -78,6 +79,11 @@ sugar_path = { workspace = true }
+ tracing = { workspace = true }
+ url = { workspace = true }
+ 
++# `once_cell::sync` cells, such as oxc_resolver's path cache, then wait like a DashMap does, so a
++# browser's main thread spins instead of trapping.
++[target.'cfg(target_family = "wasm")'.dependencies]
++once_cell = { workspace = true, features = ["parking_lot"] }
++
+ [target.'cfg(all(not(target_os = "linux"), not(target_os = "freebsd"), not(target_family = "wasm")))'.dependencies]
+ mimalloc-safe = { workspace = true, optional = true, features = ["skip_collect_on_exit", "v3"] }
+ rolldown_tracking_allocator = { workspace = true, optional = true }
+@@ -114,3 +120,7 @@ mimalloc = ["dep:mimalloc-safe"]
+ # Wrap mimalloc with allocation counters exposed via `getNativeMemoryStats()`.
+ # Costs a few atomic ops per allocation, so it is off by default.
+ tracking_allocator = ["mimalloc", "dep:rolldown_tracking_allocator"]
++
++[package.metadata.cargo-shear]
++# `once_cell` is only here to turn on its `parking_lot` feature on wasm.
++ignored = ["once_cell"]
+diff --git a/crates/rolldown_binding/src/lib.rs b/crates/rolldown_binding/src/lib.rs
+index b48d2fc1f3..41cd57902c 100644
+--- a/crates/rolldown_binding/src/lib.rs
++++ b/crates/rolldown_binding/src/lib.rs
+@@ -67,6 +67,8 @@ pub fn start_async_runtime() {}
+ 
+ #[napi_derive::module_init]
+ fn init() {
++  // The binding loads on the JS thread.
++  rolldown_utils::js_thread::mark();
+   // Pin the runtime-config snapshot at load; see `resolved_runtime_config`.
+   crate::async_runtime::resolved_runtime_config();
+   #[cfg(not(target_family = "wasm"))]
+diff --git a/crates/rolldown_binding/src/options/plugin/binding_plugin_context.rs b/crates/rolldown_binding/src/options/plugin/binding_plugin_context.rs
+index 8b30bc916e..5b19992496 100644
+--- a/crates/rolldown_binding/src/options/plugin/binding_plugin_context.rs
++++ b/crates/rolldown_binding/src/options/plugin/binding_plugin_context.rs
+@@ -266,6 +266,87 @@ impl BindingPluginContext {
+   }
+ }
+ 
++/// Debug builds only. Lets a test make a worker hold the locks that a sync context method takes,
++/// so a call of that method on the JS thread must wait for the worker.
++#[cfg(debug_assertions)]
++#[napi]
++impl BindingPluginContext {
++  /// @internal A worker takes `lock` and keeps it until `releaseAfter` of the result. The promise
++  /// resolves once the worker holds it.
++  #[napi(js_name = "__testHoldLock", ts_return_type = "Promise<BindingTestLockHold>")]
++  pub fn test_hold_lock<'env>(
++    &self,
++    env: &'env Env,
++    lock: String,
++  ) -> napi::Result<PromiseRaw<'env, BindingTestLockHold>> {
++    let inner = Arc::clone(&self.inner);
++    let release =
++      Arc::new(TestLockRelease { release_after_ms: std::sync::atomic::AtomicU64::new(u64::MAX) });
++    let worker_release = Arc::clone(&release);
++    let (held_tx, held_rx) = futures::channel::oneshot::channel();
++    let hold = rolldown_utils::futures::spawn_blocking(move || {
++      inner.hold_locks_for_test(&lock, || {
++        let _ = held_tx.send(());
++        worker_release.wait();
++      })
++    });
++    spawn_boxed_future(env, async move {
++      if held_rx.await.is_err() {
++        let result = hold.await.map_err(|err| napi::Error::from_reason(err.to_string()))?;
++        result.map_err(|err| napi::Error::from_reason(err.to_string()))?;
++      }
++      Ok(BindingTestLockHold { release })
++    })
++  }
++}
++
++#[cfg(debug_assertions)]
++struct TestLockRelease {
++  /// How long the worker keeps the lock after `releaseAfter`, or `u64::MAX` before it.
++  release_after_ms: std::sync::atomic::AtomicU64,
++}
++
++#[cfg(debug_assertions)]
++impl TestLockRelease {
++  /// Spins, so the worker never waits for the JS thread while it holds the lock. Gives up after
++  /// 10 seconds in case the test never releases it. Only the worker reads the clock: the threads
++  /// of a browser page do not share one.
++  fn wait(&self) {
++    let held = std::time::Instant::now();
++    let release_after = loop {
++      let ms = self.release_after_ms.load(std::sync::atomic::Ordering::Acquire);
++      if ms != u64::MAX {
++        break std::time::Duration::from_millis(ms);
++      }
++      if held.elapsed().as_secs() >= 10 {
++        return;
++      }
++      std::hint::spin_loop();
++    };
++    let release = std::time::Instant::now() + release_after;
++    while std::time::Instant::now() < release {
++      std::hint::spin_loop();
++    }
++  }
++}
++
++/// @internal Debug builds only. See `BindingPluginContext.__testHoldLock`.
++#[cfg(debug_assertions)]
++#[napi]
++pub struct BindingTestLockHold {
++  release: Arc<TestLockRelease>,
++}
++
++#[cfg(debug_assertions)]
++#[napi]
++impl BindingTestLockHold {
++  /// @internal The worker releases the lock `ms` milliseconds from now.
++  #[napi]
++  pub fn release_after(&self, ms: u32) {
++    self.release.release_after_ms.store(ms.into(), std::sync::atomic::Ordering::Release);
++  }
++}
++
+ impl From<PluginContext> for BindingPluginContext {
+   fn from(ctx: PluginContext) -> Self {
+     match ctx {
+diff --git a/crates/rolldown_binding/src/transform.rs b/crates/rolldown_binding/src/transform.rs
+index 9f46f5fdb5..5d201957f3 100644
+--- a/crates/rolldown_binding/src/transform.rs
++++ b/crates/rolldown_binding/src/transform.rs
+@@ -108,7 +108,7 @@ pub fn enhanced_transform(
+     filename,
+     source_text,
+     options,
+-    cache: cache.cloned(),
++    cache: cache.map(TsconfigCache::for_task),
+     yarn_pnp,
+   })
+ }
+diff --git a/crates/rolldown_binding/src/transform_cache.rs b/crates/rolldown_binding/src/transform_cache.rs
+index 0b1ea022cf..e06e721338 100644
+--- a/crates/rolldown_binding/src/transform_cache.rs
++++ b/crates/rolldown_binding/src/transform_cache.rs
+@@ -15,6 +15,11 @@ use rolldown_utils::dashmap::FxDashMap;
+ #[derive(Clone)]
+ pub struct TsconfigCache {
+   resolver: Arc<Resolver>,
++  /// The resolver of async `transform()` tasks. On wasm the sync calls on the JS thread must not
++  /// share one with them: a task reads files while it fills a resolver cache entry, and in a
++  /// browser page a worker's file read waits for the main thread.
++  #[cfg(target_family = "wasm")]
++  task_resolver: Arc<Resolver>,
+   cache: Arc<FxDashMap<PathBuf, Arc<TsConfig>>>,
+ }
+ 
+@@ -23,17 +28,20 @@ impl TsconfigCache {
+   /// Create a new transform cache with auto or manual tsconfig discovery enabled.
+   #[napi(constructor)]
+   pub fn new(yarn_pnp: bool, path_to_tsconfig: Option<String>) -> Self {
+-    Self {
+-      resolver: Arc::new(Resolver::new(ResolveOptions {
+-        tsconfig: Some(path_to_tsconfig.map_or(TsconfigDiscovery::Auto, |config_file| {
+-          TsconfigDiscovery::Manual(TsconfigOptions {
+-            config_file: PathBuf::from(config_file),
+-            references: TsconfigReferences::Auto,
+-          })
+-        })),
+-        yarn_pnp,
+-        ..Default::default()
++    let options = ResolveOptions {
++      tsconfig: Some(path_to_tsconfig.map_or(TsconfigDiscovery::Auto, |config_file| {
++        TsconfigDiscovery::Manual(TsconfigOptions {
++          config_file: PathBuf::from(config_file),
++          references: TsconfigReferences::Auto,
++        })
+       })),
++      yarn_pnp,
++      ..Default::default()
++    };
++    Self {
++      #[cfg(target_family = "wasm")]
++      task_resolver: Arc::new(Resolver::new(options.clone())),
++      resolver: Arc::new(Resolver::new(options)),
+       cache: Arc::default(),
+     }
+   }
+@@ -44,6 +52,8 @@ impl TsconfigCache {
+   #[napi]
+   pub fn clear(&self) {
+     self.resolver.clear_cache();
++    #[cfg(target_family = "wasm")]
++    self.task_resolver.clear_cache();
+     self.cache.clear();
+   }
+ 
+@@ -55,6 +65,20 @@ impl TsconfigCache {
+ }
+ 
+ impl TsconfigCache {
++  /// The cache for an async `transform()` task.
++  #[cfg(target_family = "wasm")]
++  #[must_use]
++  pub fn for_task(&self) -> Self {
++    Self { resolver: Arc::clone(&self.task_resolver), ..self.clone() }
++  }
++
++  /// The cache for an async `transform()` task.
++  #[cfg(not(target_family = "wasm"))]
++  #[must_use]
++  pub fn for_task(&self) -> Self {
++    self.clone()
++  }
++
+   /// Find and cache tsconfig for a given file path.
+   ///
+   /// Returns None if no tsconfig is found for the file.
+diff --git a/crates/rolldown_binding/src/types/js_callback_release.rs b/crates/rolldown_binding/src/types/js_callback_release.rs
+index e761a8aa2e..926f028b26 100644
+--- a/crates/rolldown_binding/src/types/js_callback_release.rs
++++ b/crates/rolldown_binding/src/types/js_callback_release.rs
+@@ -9,7 +9,7 @@
+ 
+ use std::{
+   fmt,
+-  sync::{Arc, Mutex, PoisonError, RwLock, Weak},
++  sync::{Arc, Weak},
+ };
+ 
+ use futures::Future;
+@@ -19,6 +19,8 @@ use napi::{
+   sys,
+   threadsafe_function::ThreadsafeFunctionCallMode,
+ };
++// The JS thread takes these locks, and a std lock would trap on a browser's main thread.
++use parking_lot::{Mutex, MutexGuard, RwLock};
+ 
+ use super::js_callback::{
+   InvalidReturnValue, JsCallback, JsCallbackExt, MaybeAsyncJsCallback, MaybeAsyncJsCallbackExt,
+@@ -98,7 +100,7 @@ impl<T> fmt::Debug for Releasable<T> {
+ 
+ impl<T: Clone> Releasable<T> {
+   fn get(&self) -> Option<T> {
+-    self.slot.read().unwrap_or_else(PoisonError::into_inner).clone()
++    self.slot.read().clone()
+   }
+ 
+   fn get_or_err(&self) -> napi::Result<T> {
+@@ -174,7 +176,7 @@ trait ReleaseSlot: Send + Sync {
+ impl<T: Send + Sync> ReleaseSlot for RwLock<Option<T>> {
+   fn release(&self) {
+     // Take the callback out of the slot first. Then the callback drops after the lock guard drops.
+-    let released = self.write().unwrap_or_else(PoisonError::into_inner).take();
++    let released = self.write().take();
+     drop(released);
+   }
+ }
+@@ -202,13 +204,13 @@ impl JsCallbackRelease {
+   pub fn track<T: Send + Sync + 'static>(&self, callback: Untracked<T>) -> Releasable<T> {
+     let slot = Arc::new(RwLock::new(Some(callback.0)));
+     let release_slot: Arc<dyn ReleaseSlot> = Arc::clone(&slot) as Arc<dyn ReleaseSlot>;
+-    self.slots.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(&release_slot));
++    self.slots.lock().push(Arc::downgrade(&release_slot));
+     Releasable { slot }
+   }
+ 
+   /// Releases each JS function of the group. A second call does nothing.
+   pub fn release_all(&self) {
+-    let slots = std::mem::take(&mut *self.slots.lock().unwrap_or_else(PoisonError::into_inner));
++    let slots = std::mem::take(&mut *self.slots.lock());
+     for slot in slots.iter().filter_map(Weak::upgrade) {
+       slot.release();
+     }
+@@ -303,8 +305,8 @@ impl SharedJsCallbackRelease {
+     release_groups(groups);
+   }
+ 
+-  fn lock(&self) -> std::sync::MutexGuard<'_, SharedReleaseState> {
+-    self.state.lock().unwrap_or_else(PoisonError::into_inner)
++  fn lock(&self) -> MutexGuard<'_, SharedReleaseState> {
++    self.state.lock()
+   }
+ }
+ 
+diff --git a/crates/rolldown_common/Cargo.toml b/crates/rolldown_common/Cargo.toml
+index 5d6c66077a..a24cf18610 100644
+--- a/crates/rolldown_common/Cargo.toml
++++ b/crates/rolldown_common/Cargo.toml
+@@ -29,6 +29,7 @@ oxc_index = { workspace = true }
+ oxc_str = { workspace = true }
+ oxc_resolver = { workspace = true }
+ oxc_sourcemap = { workspace = true }
++parking_lot = { workspace = true }
+ percent-encoding = { workspace = true }
+ rolldown_ecmascript = { workspace = true }
+ rolldown_error = { workspace = true }
+diff --git a/crates/rolldown_common/src/file_emitter.rs b/crates/rolldown_common/src/file_emitter.rs
+index c6e28d50a2..b27fb91594 100644
+--- a/crates/rolldown_common/src/file_emitter.rs
++++ b/crates/rolldown_common/src/file_emitter.rs
+@@ -6,6 +6,7 @@ use crate::{
+ use anyhow::Context;
+ use arcstr::ArcStr;
+ use dashmap::{DashMap, DashSet, Entry};
++use parking_lot::Mutex;
+ use rolldown_error::{BuildDiagnostic, InvalidOptionType};
+ use rolldown_std_utils::normalize_path_buf_to_slash;
+ use rolldown_utils::dashmap::{FxDashMap, FxDashSet};
+@@ -15,7 +16,6 @@ use rolldown_utils::xxhash::{xxhash_base64_url, xxhash_with_base};
+ use std::ffi::OsStr;
+ use std::path::Path;
+ use std::sync::Arc;
+-use std::sync::Mutex;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ #[derive(Debug, Default, Clone)]
+@@ -74,12 +74,21 @@ pub struct EmittedPrebuiltChunk {
+   pub is_dynamic_entry: bool,
+ }
+ 
++#[derive(Debug)]
++struct EmittedFile {
++  asset: OutputAsset,
++  /// The hash of `asset.source` that `emit_file` computed, so a flush does not hash it again.
++  source_hash: ArcStr,
++}
++
++// The JS thread takes these locks in sync plugin context calls, such as `this.emitFile`, so a
++// worker must never hold one while it waits: no `.await`, no JS call, no fs call.
+ #[derive(Debug)]
+ pub struct FileEmitter {
+   tx: Arc<Mutex<Option<futures::channel::mpsc::UnboundedSender<ModuleLoaderMsg>>>>,
+   source_hash_to_reference_id: FxDashMap<ArcStr, ArcStr>,
+   names: FxDashMap<ArcStr, u32>,
+-  files: FxDashMap<ArcStr, OutputAsset>,
++  files: FxDashMap<ArcStr, EmittedFile>,
+   chunks: FxDashMap<ArcStr, Arc<EmittedChunk>>,
+   prebuilt_chunks: FxDashMap<ArcStr, Arc<EmittedPrebuiltChunk>>,
+   /// True during the build phase (buildStart through buildEnd), false during the output
+@@ -131,13 +140,7 @@ impl FileEmitter {
+     // capacity — but the consumer draining the channel itself needs the JS thread
+     // to run plugin hooks. That cycle is the emit-chunk deadlock. Keep the channel
+     // unbounded (so `send()` never waits) and release the lock before the send.
+-    let sender = self
+-      .tx
+-      .lock()
+-      .ok()
+-      .context("Failed to acquire FileEmitter tx lock")?
+-      .clone()
+-      .context(
++    let sender = self.tx.lock().clone().context(
+         "The `PluginContext.emitFile` with `type: 'chunk'` only work at `buildStart/resolveId/load/transform/moduleParsed` hooks.",
+       )?;
+     // Emits that resolve to different modules or output files need distinct ids.
+@@ -195,7 +198,8 @@ impl FileEmitter {
+       match self.source_hash_to_reference_id.entry(hash.clone()) {
+         Entry::Occupied(entry) => {
+           let reference_id = entry.get().clone();
+-          if let Some(mut output) = self.files.get_mut(&reference_id) {
++          if let Some(mut file_entry) = self.files.get_mut(&reference_id) {
++            let output = &mut file_entry.asset;
+             // Re-pick the shortest name (ties broken lexicographically) only while building and
+             // before the asset is flushed to a bundle. Afterwards its name may already have been
+             // read via `get_file_name` and cached by a consumer (Vite does this in renderChunk),
+@@ -265,7 +269,7 @@ impl FileEmitter {
+ 
+   pub fn get_file_name(&self, reference_id: &str) -> anyhow::Result<ArcStr> {
+     if let Some(file) = self.files.get(reference_id) {
+-      return Ok(file.filename.clone());
++      return Ok(file.asset.filename.clone());
+     }
+     if let Some(chunk) = self.chunks.get(reference_id) {
+       if let Some(filename) = chunk.file_name.as_ref() {
+@@ -369,20 +373,23 @@ impl FileEmitter {
+     }
+     self.files.insert(
+       reference_id,
+-      OutputAsset {
+-        filename: file.file_name.clone().unwrap(),
+-        immutable: file.immutable,
+-        source: std::mem::take(&mut file.source),
+-        names: std::mem::take(&mut file.name).map_or(vec![], |name| vec![name]),
+-        original_file_names: std::mem::take(&mut file.original_file_name)
+-          .map_or(vec![], |original_file_name| vec![original_file_name]),
++      EmittedFile {
++        asset: OutputAsset {
++          filename: file.file_name.clone().unwrap(),
++          immutable: file.immutable,
++          source: std::mem::take(&mut file.source),
++          names: std::mem::take(&mut file.name).map_or(vec![], |name| vec![name]),
++          original_file_names: std::mem::take(&mut file.original_file_name)
++            .map_or(vec![], |original_file_name| vec![original_file_name]),
++        },
++        source_hash: hash.clone(),
+       },
+     );
+     Ok(())
+   }
+ 
+   pub fn asset_and_prebuilt_chunk_filenames(&self) -> impl Iterator<Item = ArcStr> + '_ {
+-    let assets = self.files.iter().map(|file| file.filename.clone());
++    let assets = self.files.iter().map(|file| file.asset.filename.clone());
+     assets.chain(self.prebuilt_chunks.iter().map(|chunk| chunk.file_name.clone()))
+   }
+ 
+@@ -393,7 +400,7 @@ impl FileEmitter {
+   ) {
+     let mut additional_assets = Vec::new();
+     self.files.iter_mut().for_each(|mut file| {
+-      let (key, value) = file.pair_mut();
++      let (key, EmittedFile { asset: value, source_hash }) = file.pair_mut();
+       if self.emitted_files.contains(key) {
+         return;
+       }
+@@ -413,9 +420,7 @@ impl FileEmitter {
+ 
+       // Record the hash of the flushed source, so that a re-emission with unchanged
+       // content stays deduplicated and a changed one is flushed again.
+-      let source_hash: ArcStr =
+-        xxhash_with_base(value.source.as_bytes(), self.options.hash_characters.base()).into();
+-      self.emitted_file_source_hashes.insert(key.clone(), source_hash);
++      self.emitted_file_source_hashes.insert(key.clone(), source_hash.clone());
+ 
+       let mut names = std::mem::take(&mut value.names);
+       names.sort_unstable_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
+@@ -473,9 +478,8 @@ impl FileEmitter {
+   pub fn set_context_load_modules_tx(
+     &self,
+     tx: Option<futures::channel::mpsc::UnboundedSender<ModuleLoaderMsg>>,
+-  ) -> anyhow::Result<()> {
+-    *self.tx.lock().ok().context("Failed to acquire FileEmitter tx lock")? = tx;
+-    Ok(())
++  ) {
++    *self.tx.lock() = tx;
+   }
+ 
+   /// Enter the build phase, where dedup re-picks the shortest same-source name (see `emit_file`).
+@@ -498,6 +502,21 @@ impl FileEmitter {
+     self.module_to_file_ref.get(module_id).map(|v| v.value().clone())
+   }
+ 
++  /// Debug builds only, for the JS thread lock tests: runs `then` while this thread holds every
++  /// lock of the emitter, in the order `emit_file` takes them.
++  #[cfg(debug_assertions)]
++  pub fn hold_locks_for_test(&self, then: impl FnOnce()) {
++    use crate::test_lock_hold::hold_shards;
++    let _tx = self.tx.lock();
++    hold_shards(&self.source_hash_to_reference_id, || {
++      hold_shards(&self.files, || {
++        hold_shards(&self.names, || {
++          hold_shards(&self.chunks, || hold_shards(&self.prebuilt_chunks, then));
++        });
++      });
++    });
++  }
++
+   pub fn clear(&self) {
+     self.chunks.clear();
+     self.files.clear();
+@@ -542,7 +561,7 @@ mod tests {
+       let options = NormalizedBundlerOptions { cwd: cwd.to_path_buf(), ..Default::default() };
+       let emitter = FileEmitter::new(Arc::new(options));
+       let (tx, _rx) = futures::channel::mpsc::unbounded();
+-      emitter.set_context_load_modules_tx(Some(tx)).unwrap();
++      emitter.set_context_load_modules_tx(Some(tx));
+       emitter
+         .emit_chunk(Arc::new(EmittedChunk { id: id.to_string(), ..Default::default() }))
+         .unwrap()
+diff --git a/crates/rolldown_common/src/lib.rs b/crates/rolldown_common/src/lib.rs
+index a6dbafa505..f631c03a31 100644
+--- a/crates/rolldown_common/src/lib.rs
++++ b/crates/rolldown_common/src/lib.rs
+@@ -7,6 +7,8 @@ mod inner_bundler_options;
+ mod module;
+ mod module_loader;
+ mod source_map_gen_msg;
++#[cfg(debug_assertions)]
++pub mod test_lock_hold;
+ mod type_aliases;
+ mod types;
+ mod utils;
+diff --git a/crates/rolldown_common/src/test_lock_hold.rs b/crates/rolldown_common/src/test_lock_hold.rs
+new file mode 100644
+index 0000000000..fb9393bbbc
+--- /dev/null
++++ b/crates/rolldown_common/src/test_lock_hold.rs
+@@ -0,0 +1,24 @@
++//! Debug builds only. The JS thread lock tests make a worker hold the locks that a sync plugin
++//! context method takes, then call the method on the JS thread, which must wait for the worker.
++
++use std::hash::{BuildHasher, Hash};
++
++use dashmap::{DashMap, DashSet};
++
++/// Runs `then` while this thread holds the write lock of every shard of `map`.
++pub fn hold_shards<K: Eq + Hash, V, S: BuildHasher + Clone, R>(
++  map: &DashMap<K, V, S>,
++  then: impl FnOnce() -> R,
++) -> R {
++  let _guards: Vec<_> = map.shards().iter().map(|shard| shard.write()).collect();
++  then()
++}
++
++/// Runs `then` while this thread holds the write lock of every shard of `set`.
++pub fn hold_set_shards<K: Eq + Hash, S: BuildHasher + Clone, R>(
++  set: &DashSet<K, S>,
++  then: impl FnOnce() -> R,
++) -> R {
++  let _guards: Vec<_> = set.shards().iter().map(|shard| shard.write()).collect();
++  then()
++}
+diff --git a/crates/rolldown_common/src/types/module_side_effects_overrides.rs b/crates/rolldown_common/src/types/module_side_effects_overrides.rs
+index 0fc81112ad..2a14987159 100644
+--- a/crates/rolldown_common/src/types/module_side_effects_overrides.rs
++++ b/crates/rolldown_common/src/types/module_side_effects_overrides.rs
+@@ -124,6 +124,13 @@ impl ModuleSideEffectsOverrides {
+     self.option_fn_results.clear();
+   }
+ 
++  /// Debug builds only, for the JS thread lock tests: runs `then` while this thread holds both maps.
++  #[cfg(debug_assertions)]
++  pub fn hold_locks_for_test(&self, then: impl FnOnce()) {
++    use crate::test_lock_hold::hold_shards;
++    hold_shards(&self.values, || hold_shards(&self.option_fn_results, then));
++  }
++
+   /// The result of the `treeshake.moduleSideEffects` function for `module_id`, if it ran.
+   pub fn option_fn_result(&self, module_id: &str) -> Option<OptionFnResult> {
+     self.option_fn_results.get(self.key(module_id)).map(|value| *value)
+diff --git a/crates/rolldown_plugin/Cargo.toml b/crates/rolldown_plugin/Cargo.toml
+index f18f22abc5..fe55dce5d8 100644
+--- a/crates/rolldown_plugin/Cargo.toml
++++ b/crates/rolldown_plugin/Cargo.toml
+@@ -27,6 +27,7 @@ derive_more = { workspace = true }
+ futures = { workspace = true }
+ nodejs-built-in-modules = { workspace = true }
+ oxc_index = { workspace = true }
++parking_lot = { workspace = true }
+ rolldown_common = { workspace = true }
+ rolldown_devtools = { workspace = true }
+ rolldown_fs = { workspace = true }
+diff --git a/crates/rolldown_plugin/src/plugin_context/native_plugin_context.rs b/crates/rolldown_plugin/src/plugin_context/native_plugin_context.rs
+index 645be13588..6695fd08a9 100644
+--- a/crates/rolldown_plugin/src/plugin_context/native_plugin_context.rs
++++ b/crates/rolldown_plugin/src/plugin_context/native_plugin_context.rs
+@@ -1,7 +1,7 @@
+ use std::{
+   borrow::Cow,
+   path::{Path, PathBuf},
+-  sync::{Arc, Mutex, Weak},
++  sync::{Arc, Weak},
+ };
+ 
+ use anyhow::Context;
+@@ -45,7 +45,8 @@ pub struct NativePluginContextImpl {
+   pub(crate) watch_files: Arc<FxDashSet<ArcStr>>,
+   pub(crate) module_infos: SharedModuleInfoDashMap,
+   pub(crate) module_side_effects_overrides: SharedModuleSideEffectsOverrides,
+-  pub(crate) tx: Arc<Mutex<Option<futures::channel::mpsc::UnboundedSender<ModuleLoaderMsg>>>>,
++  pub(crate) tx:
++    Arc<parking_lot::Mutex<Option<futures::channel::mpsc::UnboundedSender<ModuleLoaderMsg>>>>,
+   pub(crate) session: rolldown_devtools::Session,
+   /// Shared handle to the owning `PluginDriver`'s `onLog` task collector
+   #[debug(skip)]
+@@ -77,7 +78,7 @@ impl NativePluginContextImpl {
+     self.mark_not_cacheable(|| format!("plugin `{}` called `this.load`", self.plugin_name));
+     // Clone out the sender under the lock, then drop the lock before awaiting.
+     let sender = {
+-      let guard = self.tx.lock().ok().context("Failed to acquire PluginDriver tx lock")?.clone();
++      let guard = self.tx.lock().clone();
+       guard.context("The `PluginContext.load` only work at `resolveId/load/transform/moduleParsed` hooks. If you using it at resolveId hook, please make sure it could not load the entry module.")?
+     };
+     let resolved_id = ResolvedId {
+@@ -407,6 +408,33 @@ impl NativePluginContextImpl {
+     self.module_side_effects_overrides.write(module_id, side_effects)
+   }
+ 
++  /// Debug builds only, for the JS thread lock tests: runs `then` while this thread holds `lock`,
++  /// one of the structures that the sync context methods lock.
++  #[cfg(debug_assertions)]
++  pub fn hold_locks_for_test(&self, lock: &str, then: impl FnOnce()) -> anyhow::Result<()> {
++    use rolldown_common::test_lock_hold::{hold_set_shards, hold_shards};
++    match lock {
++      "moduleInfos" => hold_shards(&self.module_infos, then),
++      "moduleSideEffectsOverrides" => self.module_side_effects_overrides.hold_locks_for_test(then),
++      "watchFiles" => hold_set_shards(&self.watch_files, then),
++      "transformDependencies" => {
++        let plugin_driver =
++          self.plugin_driver.upgrade().context("Plugin driver is already dropped.")?;
++        hold_shards(&plugin_driver.transform_dependencies, then);
++      }
++      "fileEmitter" => self.file_emitter.hold_locks_for_test(then),
++      "cacheRecorder" => {
++        self
++          .cache_recorder
++          .as_ref()
++          .context("This hook call is not recorded.")?
++          .hold_locks_for_test(then);
++      }
++      _ => anyhow::bail!("Unknown lock: {lock}"),
++    }
++    Ok(())
++  }
++
+   pub fn get_module_ids(&self) -> Vec<ArcStr> {
+     self.module_infos.iter().map(|v| v.key().clone()).collect()
+   }
+@@ -430,7 +458,7 @@ impl NativePluginContextImpl {
+       let result = on_log.call(level, log);
+       // Keep the handle so the build can await it at a barrier and fail if the callback errored.
+       let handle = rolldown_utils::futures::spawn(result);
+-      self.log_hook_tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(handle);
++      self.log_hook_tasks.lock().push(handle);
+     }
+   }
+ 
+diff --git a/crates/rolldown_plugin/src/plugin_driver/mod.rs b/crates/rolldown_plugin/src/plugin_driver/mod.rs
+index 700612e7a4..e005dade80 100644
+--- a/crates/rolldown_plugin/src/plugin_driver/mod.rs
++++ b/crates/rolldown_plugin/src/plugin_driver/mod.rs
+@@ -6,15 +6,12 @@ mod watch_hooks;
+ 
+ pub use plugin_driver_factory::PluginDriverFactory;
+ 
+-use std::{
+-  ops::Deref,
+-  sync::{Arc, Mutex},
+-};
++use std::{ops::Deref, sync::Arc};
+ 
+-use anyhow::Context;
+ use arcstr::ArcStr;
+ use dashmap::DashMap;
+ use event_listener::Event;
++use parking_lot::Mutex;
+ use rolldown_common::{
+   ModuleId, ModuleIdx, ModuleInfo, ModuleInfoSideEffects, ModuleLoaderMsg,
+   NormalizedBundlerOptions, PluginIdx, SharedFileEmitter, SharedModuleInfoDashMap,
+@@ -139,16 +136,13 @@ impl PluginDriver {
+     self.context_load_completion_manager.clear();
+     self.file_emitter.clear();
+     // A task left over from the previous build must not fail the next one.
+-    self.log_hook_tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
++    self.log_hook_tasks.lock().clear();
+   }
+ 
+   /// Await all pending `onLog` callback tasks and return the errors they produced.
+   /// Drains the collector, so it is safe to call more than once
+   pub async fn await_log_hook_tasks(&self) -> Vec<anyhow::Error> {
+-    let handles = {
+-      let mut guard = self.log_hook_tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+-      std::mem::take(&mut *guard)
+-    };
++    let handles = std::mem::take(&mut *self.log_hook_tasks.lock());
+     let mut errors = Vec::new();
+     for handle in handles {
+       match handle.await {
+@@ -205,9 +199,8 @@ impl PluginDriver {
+   pub fn set_context_load_modules_tx(
+     &self,
+     tx: Option<futures::channel::mpsc::UnboundedSender<ModuleLoaderMsg>>,
+-  ) -> anyhow::Result<()> {
+-    *self.tx.lock().ok().context("Failed to acquire PluginDriver tx lock")? = tx;
+-    Ok(())
++  ) {
++    *self.tx.lock() = tx;
+   }
+ 
+   pub fn mark_context_load_progress(&self, module_id: ModuleId, progress: ContextLoadProgress) {
+@@ -286,11 +279,7 @@ impl PluginDriver {
+           // As in `NativePluginContextImpl::log`: the build awaits the result at a barrier.
+           if let Some(on_log) = &ctx.options.on_log {
+             let handle = rolldown_utils::futures::spawn(on_log.call(level, log));
+-            self
+-              .log_hook_tasks
+-              .lock()
+-              .unwrap_or_else(std::sync::PoisonError::into_inner)
+-              .push(handle);
++            self.log_hook_tasks.lock().push(handle);
+           }
+         }
+         RecordedAction::JsLog { level, json } => {
+@@ -336,14 +325,14 @@ struct ProgressWatchState {
+ }
+ 
+ struct ProgressWatch {
+-  state: std::sync::Mutex<ProgressWatchState>,
++  state: Mutex<ProgressWatchState>,
+   event: Event,
+ }
+ 
+ impl ProgressWatch {
+   fn new(initial: Option<ContextLoadProgress>) -> Arc<Self> {
+     Arc::new(Self {
+-      state: std::sync::Mutex::new(ProgressWatchState { progress: initial, closed: false }),
++      state: Mutex::new(ProgressWatchState { progress: initial, closed: false }),
+       event: Event::new(),
+     })
+   }
+@@ -354,7 +343,7 @@ struct ProgressSender(Arc<ProgressWatch>);
+ impl ProgressSender {
+   fn advance(&self, progress: ContextLoadProgress) {
+     let changed = {
+-      let mut guard = self.0.state.lock().expect("progress watch lock poisoned");
++      let mut guard = self.0.state.lock();
+       if guard.progress.is_some_and(|current| current >= progress) {
+         false
+       } else {
+@@ -370,10 +359,7 @@ impl ProgressSender {
+ 
+ impl Drop for ProgressSender {
+   fn drop(&mut self) {
+-    {
+-      let mut guard = self.0.state.lock().expect("progress watch lock poisoned");
+-      guard.closed = true;
+-    }
++    self.0.state.lock().closed = true;
+     self.0.event.notify(usize::MAX);
+   }
+ }
+@@ -408,7 +394,7 @@ impl ContextLoadCompletionManager {
+     };
+     loop {
+       let listener = {
+-        let guard = watch.state.lock().expect("progress watch lock poisoned");
++        let guard = watch.state.lock();
+         if guard.progress.is_some_and(|current| current >= progress) {
+           return;
+         }
+diff --git a/crates/rolldown_plugin/src/plugin_driver/plugin_driver_factory.rs b/crates/rolldown_plugin/src/plugin_driver/plugin_driver_factory.rs
+index 10492a8aa6..1469400e20 100644
+--- a/crates/rolldown_plugin/src/plugin_driver/plugin_driver_factory.rs
++++ b/crates/rolldown_plugin/src/plugin_driver/plugin_driver_factory.rs
+@@ -44,7 +44,7 @@ impl PluginDriverFactory {
+     let module_meta_build = module_meta.start_build();
+     let watch_files = Arc::new(FxDashSet::default());
+     let meta = Arc::new(PluginContextMeta::default());
+-    let tx = Arc::new(std::sync::Mutex::new(None));
++    let tx = Arc::new(parking_lot::Mutex::new(None));
+     let log_hook_tasks = crate::plugin_driver::SharedLogHookTasks::default();
+     let mut plugin_usage_vec = IndexVec::new();
+ 
+diff --git a/crates/rolldown_plugin/src/types/module_cache_recorder.rs b/crates/rolldown_plugin/src/types/module_cache_recorder.rs
+index efd669ba15..ded97df6df 100644
+--- a/crates/rolldown_plugin/src/types/module_cache_recorder.rs
++++ b/crates/rolldown_plugin/src/types/module_cache_recorder.rs
+@@ -1,9 +1,10 @@
+ use std::sync::{
+-  Arc, Mutex,
++  Arc,
+   atomic::{AtomicBool, Ordering},
+ };
+ 
+ use arcstr::ArcStr;
++use parking_lot::Mutex;
+ use rolldown_common::{
+   EmittedAsset, EmittedChunk, EmittedPrebuiltChunk, JsModuleMeta, JsModuleMetaEntry, Log, LogLevel,
+   side_effects::HookSideEffects,
+@@ -28,6 +29,7 @@ pub struct ModuleCacheRecorder {
+   /// whatever importer they get.
+   module_id: ArcStr,
+   not_cacheable: AtomicBool,
++  // The JS thread takes these locks, and a std lock would trap on a browser's main thread.
+   not_cacheable_reason: Mutex<Option<String>>,
+   effects: Mutex<RecordedEffects>,
+   #[debug(skip)]
+@@ -101,9 +103,7 @@ impl ModuleCacheRecorder {
+   /// The module gets no saved result. The first reason is kept for debugging.
+   pub fn mark_not_cacheable(&self, reason: impl FnOnce() -> String) {
+     if !self.not_cacheable.swap(true, Ordering::Relaxed) {
+-      if let Ok(mut slot) = self.not_cacheable_reason.lock() {
+-        *slot = Some(reason());
+-      }
++      *self.not_cacheable_reason.lock() = Some(reason());
+     }
+   }
+ 
+@@ -112,7 +112,7 @@ impl ModuleCacheRecorder {
+   }
+ 
+   pub fn not_cacheable_reason(&self) -> Option<String> {
+-    self.not_cacheable_reason.lock().ok().and_then(|slot| slot.clone())
++    self.not_cacheable_reason.lock().clone()
+   }
+ 
+   pub fn record(&self, action: RecordedAction) {
+@@ -124,30 +124,33 @@ impl ModuleCacheRecorder {
+     {
+       observer.registered(&self.module_id, path);
+     }
+-    if let Ok(mut effects) = self.effects.lock() {
+-      effects.actions.push(action);
+-    }
++    self.effects.lock().actions.push(action);
+   }
+ 
+   pub fn record_hook_side_effects(&self, value: HookSideEffects) {
+-    if let Ok(mut effects) = self.effects.lock() {
+-      effects.hook_side_effects = Some(value);
+-    }
++    self.effects.lock().hook_side_effects = Some(value);
+   }
+ 
+   pub fn record_js_meta(&self, entries: Vec<JsModuleMetaEntry>) {
+-    if let Ok(mut effects) = self.effects.lock() {
+-      effects.js_meta.merge(entries);
+-    }
++    self.effects.lock().js_meta.merge(entries);
+   }
+ 
+   /// The number of actions recorded so far. The module task reads it when `transform` has
+   /// ended, to tell the actions of `load` and `transform` from the actions of the resolve hooks.
+   pub fn action_count(&self) -> usize {
+-    self.effects.lock().map_or(0, |effects| effects.actions.len())
++    self.effects.lock().actions.len()
++  }
++
++  /// Debug builds only, for the JS thread lock tests: runs `then` while this thread holds both
++  /// locks.
++  #[cfg(debug_assertions)]
++  pub fn hold_locks_for_test(&self, then: impl FnOnce()) {
++    let _reason = self.not_cacheable_reason.lock();
++    let _effects = self.effects.lock();
++    then();
+   }
+ 
+   pub fn take_effects(&self) -> RecordedEffects {
+-    self.effects.lock().map(|mut effects| std::mem::take(&mut *effects)).unwrap_or_default()
++    std::mem::take(&mut *self.effects.lock())
+   }
+ }
+diff --git a/crates/rolldown_utils/src/futures.rs b/crates/rolldown_utils/src/futures.rs
+index 1c2f374f2e..427666e714 100644
+--- a/crates/rolldown_utils/src/futures.rs
++++ b/crates/rolldown_utils/src/futures.rs
+@@ -5,10 +5,16 @@ use futures::Future;
+ // runtime's take two (`<F, T>`).
+ // See internal-docs/async-runtime/implementation.md, "Rust core: facades, module loader, Rayon".
+ pub use crate::async_runtime::{
+-  JoinError, JoinHandle, RuntimeConfigError as SpawnError, block_on, spawn_blocking,
+-  spawn_detached, try_spawn_blocking,
++  JoinError, JoinHandle, RuntimeConfigError as SpawnError, spawn_blocking, spawn_detached,
++  try_spawn_blocking,
+ };
+ 
++#[track_caller]
++pub fn block_on<F: Future>(future: F) -> F::Output {
++  crate::js_thread::assert_may_block("`block_on`");
++  crate::async_runtime::block_on(future)
++}
++
+ /// Submit a fire-and-forget future without consuming it when no executor is
+ /// reachable; `Err` hands the future back so the caller decides its fate.
+ ///
+diff --git a/crates/rolldown_utils/src/js_thread.rs b/crates/rolldown_utils/src/js_thread.rs
+new file mode 100644
+index 0000000000..3d21fc38f5
+--- /dev/null
++++ b/crates/rolldown_utils/src/js_thread.rs
+@@ -0,0 +1,37 @@
++//! Debug check that the JS thread never reaches a call that always blocks. In a browser page the
++//! JS thread is the main thread, where a blocking wait traps.
++
++use std::cell::Cell;
++
++thread_local! {
++  static IS_JS_THREAD: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Marks the current thread as a JS thread.
++pub fn mark() {
++  IS_JS_THREAD.set(true);
++}
++
++/// Panics in debug builds when the current thread is a JS thread. Call it before a wait that
++/// always blocks, such as a thread join.
++#[inline]
++#[track_caller]
++pub fn assert_may_block(what: &str) {
++  debug_assert!(!IS_JS_THREAD.get(), "{what} must not run on the JS thread, which may not block");
++}
++
++#[cfg(test)]
++mod tests {
++  use super::{assert_may_block, mark};
++
++  #[test]
++  fn a_marked_thread_may_not_block() {
++    assert_may_block("an unmarked thread");
++    let result = std::thread::spawn(|| {
++      mark();
++      assert_may_block("a thread join");
++    })
++    .join();
++    assert_eq!(result.is_err(), cfg!(debug_assertions));
++  }
++}
+diff --git a/crates/rolldown_utils/src/lib.rs b/crates/rolldown_utils/src/lib.rs
+index 59cf943f19..3af2f90904 100644
+--- a/crates/rolldown_utils/src/lib.rs
++++ b/crates/rolldown_utils/src/lib.rs
+@@ -14,6 +14,7 @@ pub mod ecmascript;
+ pub mod futures;
+ pub mod index_bitset;
+ pub mod indexmap;
++pub mod js_thread;
+ pub mod light_guess;
+ pub mod mime;
+ pub mod percent_encoding;
+diff --git a/crates/rolldown_watcher/Cargo.toml b/crates/rolldown_watcher/Cargo.toml
+index 6985fad363..37c4004dfe 100644
+--- a/crates/rolldown_watcher/Cargo.toml
++++ b/crates/rolldown_watcher/Cargo.toml
+@@ -21,6 +21,7 @@ async-lock = { workspace = true }
+ event-listener = { workspace = true }
+ futures = { workspace = true }
+ oxc_index = { workspace = true }
++parking_lot = { workspace = true }
+ rolldown = { workspace = true, features = ["experimental"] }
+ rolldown_common = { workspace = true }
+ rolldown_error = { workspace = true }
+diff --git a/crates/rolldown_watcher/src/watcher.rs b/crates/rolldown_watcher/src/watcher.rs
+index 542d4ff288..f302c50709 100644
+--- a/crates/rolldown_watcher/src/watcher.rs
++++ b/crates/rolldown_watcher/src/watcher.rs
+@@ -75,7 +75,8 @@ struct CoordinatorState {
+ ///
+ /// Usage: `Watcher::new(configs, handler, &config)` → `watcher.run()` → `watcher.close()`.
+ pub struct Watcher {
+-  coordinator_state: std::sync::Mutex<CoordinatorState>,
++  /// `run()` locks it on the JS thread, where a std lock would trap in a browser page.
++  coordinator_state: parking_lot::Mutex<CoordinatorState>,
+   tx: mpsc::UnboundedSender<WatcherMsg>,
+   closed: Arc<AtomicBool>,
+   close_notify: Arc<Event>,
+@@ -104,7 +105,7 @@ impl Watcher {
+     let coordinator_future: PendingCoordinatorFuture = Box::pin(coordinator.run());
+ 
+     Ok(Self {
+-      coordinator_state: std::sync::Mutex::new(CoordinatorState {
++      coordinator_state: parking_lot::Mutex::new(CoordinatorState {
+         coordinator: Some(coordinator_future),
+         handle: None,
+       }),
+@@ -118,7 +119,7 @@ impl Watcher {
+   /// runtime refuses to spawn, the coordinator stays intact so a later `run()`
+   /// or `close()` can retry.
+   pub fn run(&self) -> Result<(), WatcherStartError> {
+-    let mut state = self.coordinator_state.lock().unwrap();
++    let mut state = self.coordinator_state.lock();
+     let Some(coordinator) = state.coordinator.take() else {
+       return Ok(());
+     };
+@@ -138,7 +139,7 @@ impl Watcher {
+ 
+   /// Gives consumers a reliable way to await the watcher's completion.
+   pub async fn wait_for_close(&self) {
+-    let handle = self.coordinator_state.lock().unwrap().handle.clone();
++    let handle = self.coordinator_state.lock().handle.clone();
+     if let Some(handle) = handle {
+       handle.await;
+     }
+diff --git a/internal-docs/async-runtime/implementation.md b/internal-docs/async-runtime/implementation.md
+index 5ce28abd93..99f1910452 100644
+--- a/internal-docs/async-runtime/implementation.md
++++ b/internal-docs/async-runtime/implementation.md
+@@ -155,9 +155,11 @@ an already-failed handle, which a caller would not notice.
+ - `[patch.crates-io]` `parking_lot_core`: on
+   `wasm32-wasip1-threads` the released crate picks a parker that panics
+   (stable rustc never sets `target_feature = "atomics"`); the fork parks on
+-  std's futex `Mutex`/`Condvar` for the threaded WASI triples only. Drop it
+-  once a release ships
+-  [Amanieu/parking_lot#538](https://github.com/Amanieu/parking_lot/pull/538).
++  wasi-libc's pthread mutex and condvar for the threaded WASI triples only, as
++  0.10 does, so a browser main thread spins in emnapi's futex hook instead of
++  trapping (see [js-thread](../js-thread/design.md)). Drop it once DashMap and
++  `parking_lot` 0.12 move to `parking_lot_core` 0.10
++  ([Amanieu/parking_lot#538](https://github.com/Amanieu/parking_lot/pull/538)).
+ 
+ ## CurrentThread task host
+ 
+diff --git a/internal-docs/js-thread/design.md b/internal-docs/js-thread/design.md
+new file mode 100644
+index 0000000000..4bedfc5977
+--- /dev/null
++++ b/internal-docs/js-thread/design.md
+@@ -0,0 +1,86 @@
++# JS Thread Locks: Design & Principles
++
++## Summary
++
++Rolldown's sync JS API (the plugin context methods such as `this.getModuleInfo`, `this.emitFile` and
++`this.addWatchFile`, the dev engine getters, `transformSync`) runs on the JS thread and takes locks
++that worker threads also take. On threaded WASI in a browser page, the JS thread is the page's main
++thread, and a plain wait there traps with "Atomics.wait cannot be called in this context". This doc
++gives the three rules that keep such a lock safe on every host, and why rolldown keeps the locks
++instead of removing them. The machinery is in [implementation.md](./implementation.md).
++
++## Rules
++
++1. **I1, no trap.** Every wait the JS thread can do is a wait the host allows. On threaded WASI that
++   means it goes through wasi-libc's futex hook `__wasilibc_futex_wait_maybe_busy`. emnapi
++   overrides that hook: on a browser main thread it spins until the value changes, on other threads
++   it does `memory.atomic.wait`. In code: a lock that the JS thread takes and a worker can hold is a
++   `parking_lot` lock, a DashMap or DashSet, or a `once_cell` cell, never a `std::sync` primitive.
++   Rolldown's `parking_lot_core` fork and `parking_lot_core` 0.10 park through wasi-libc's pthread
++   mutex and condvar, which use the hook. std's locks call `memory.atomic.wait32` directly.
++2. **I2, no hang.** No thread holds such a lock while it waits for the JS thread: no `.await`, no JS
++   call, no `block_on`, and no file system call. In a browser page every file system call of a worker
++   is sent to the main thread (`createFsProxy`), so a worker that reads a file under a lock while the
++   main thread spins for that lock never gets an answer. With I2, every spin of the JS thread ends
++   when the holder finishes its CPU work.
++3. **I3, short.** The critical sections of these locks do CPU work only and stay short, so the JS
++   thread spins for microseconds. For example, `FileEmitter::emit_file` keeps the hash it computes,
++   so a flush does not hash every asset again under the `files` shard locks.
++
++The JS thread itself never calls JS while it holds one of these locks.
++
++## How each primitive waits on `wasm32-wasip1-threads`
++
++| Primitive                                                                        | Wait                                           | On a page main thread |
++| -------------------------------------------------------------------------------- | ---------------------------------------------- | --------------------- |
++| std `Mutex`, `RwLock`, `Condvar`, `Once`, `OnceLock`, `LazyLock`, `park`, `mpsc` | `memory.atomic.wait32` directly                | traps                 |
++| `parking_lot`, DashMap, `once_cell` with `parking_lot` (through the fork)        | pthread mutex and condvar, then the futex hook | spins (emnapi)        |
++| `parking_lot` 0.13 (`parking_lot_core` 0.10)                                     | pthread mutex and condvar, then the futex hook | spins (emnapi)        |
++| `once_cell::sync` without the `parking_lot` feature                              | `thread::park`                                 | traps                 |
++| emnapi's own locks (TSFN queue, async work)                                      | the futex hook                                 | spins (emnapi)        |
++| crossbeam queues, futures channels, atomics, `memory.atomic.notify`              | no wait                                        | fine                  |
++
++`std::thread::available_parallelism()` is 1 on `wasm32-wasip1-threads`, so every DashMap there has
++only 4 shards. A JS-thread read meets a worker's write much more often than on native.
++
++## Why not remove the locks
++
++- **Lock-free maps.** papaya parks on resize and allocation with std's `Mutex` and `thread::park`.
++  A skip list costs string compares on the hot worker paths. And `emitFile` with `getFileName` needs
++  one name table that Rust plugins on workers also write.
++- **Snapshots for JS.** They cover reads only. `emitFile`, `addWatchFile` and
++  `setModuleSideEffects` write shared state, and a snapshot per call costs O(modules).
++- **Run the locked work on a worker.** The API is sync, so the JS thread must still wait for the
++  result, and now it also needs a free worker.
++- **A `try_lock` and spin facade for the JS thread.** It misses the unlock side: when the JS thread
++  releases a shard that a worker parked on, `parking_lot_core` wakes it under the bucket lock and the
++  parker's lock. It also needs a second API next to every DashMap call.
++- **A spin-only parker for marked threads.** It needs a new API in the fork to know which thread may
++  not wait. wasi-libc and emnapi already make that decision in the futex hook.
++
++So rolldown routes every wait it controls through the platform's wait (I1) and keeps the holders
++short and independent of the JS thread (I2, I3). The async runtime has a stricter rule, "a thread
++outside the pool never locks or waits" ([async-runtime](../async-runtime/design.md)), because its
++locks sat on the hottest path and had long holders. The plugin context cannot follow that rule:
++`emitFile` and `getFileName` must share state with workers.
++
++## Known gaps
++
++- A std `OnceLock` or `LazyLock` static that the JS thread reads first while a worker runs its
++  initializer. None was found on a JS path.
++- Third-party std locks: `event-listener` inside `ProgressWatch` (a `PluginDriver` dropped on the JS
++  thread notifies it), napi-rs's threadsafe function `RwLock` (no writer on another thread) and class
++  registry (JS thread only).
++- `oxc_resolver_napi`'s `ResolverFactory` shares one resolver between its sync and async methods.
++  A sync call can wait for an async task that reads files in a resolver cache initializer, which
++  breaks I2 in a browser page. Rolldown's own `TsconfigCache` gives the async `transform()` tasks
++  their own resolver on wasm for this reason.
++- On native, `BundleFactory::create_bundle` runs on the JS thread and waits for the deferred-drop
++  worker (`defer_drop::drain`). That is a short stall, not a trap, and wasm drops inline.
++- A spin on the main thread is jank while a preempted worker holds a shard, not a trap.
++
++## Related
++
++- [implementation.md](./implementation.md): the locks on JS paths, the debug marker and the tests
++- [async-runtime](../async-runtime/design.md): the runtime's own rule for the JS thread
++- [bundler-data-lifecycle](../bundler-data-lifecycle/implementation.md): finalizers on the JS thread
+diff --git a/internal-docs/js-thread/implementation.md b/internal-docs/js-thread/implementation.md
+new file mode 100644
+index 0000000000..29c8e94f3b
+--- /dev/null
++++ b/internal-docs/js-thread/implementation.md
+@@ -0,0 +1,65 @@
++# JS Thread Locks: Implementation
++
++> The rationale and principles behind this live in [design.md](./design.md).
++
++## Summary
++
++Which locks the JS thread takes, how each one waits, and how the tests check it.
++
++## The wait primitive
++
++- `[patch.crates-io] parking_lot_core` points at a fork whose threaded WASI parker is `unix.rs`
++  (pthread mutex and condvar), as in `parking_lot_core` 0.10. DashMap, `parking_lot` 0.12 and
++  `once_cell` all park through it. The fork's `core/tests/wasi_futex_hook.rs` overrides the futex
++  hook like emnapi and checks that a marked thread's waits in `Mutex`, `RwLock`, `Condvar` and `Once`
++  go through it (the released 0.9 parker bypasses it: 0 waits).
++- `rolldown_binding` turns on `once_cell`'s `parking_lot` feature on wasm only, so `once_cell::sync`
++  cells (oxc_resolver's path cache, DashMap's shard count) park through the same parker.
++- Rolldown's own locks on JS paths use `parking_lot` 0.13, whose `parking_lot_core` 0.10 is
++  pthread based on WASI already.
++
++## Locks the JS thread takes
++
++| JS call                                                         | Lock                                                                                                  |
++| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
++| `getModuleInfo`, `getModuleIds`, `moduleSideEffects` getter     | `module_infos` (DashMap), `ModuleSideEffectsOverrides` maps                                           |
++| `moduleSideEffects` setter                                      | `ModuleSideEffectsOverrides` maps                                                                     |
++| `addWatchFile` (plugin, `load` and `transform` contexts)        | `watch_files` (DashSet), `PluginDriver::transform_dependencies` (DashMap)                             |
++| `emitFile`, `getFileName`                                       | `FileEmitter` maps (DashMap), `FileEmitter::tx` (`parking_lot::Mutex`)                                |
++| persistent cache: `markNotCacheable`, logs, `meta`              | `ModuleCacheRecorder` (`parking_lot::Mutex`)                                                          |
++| `bundle.generate` / `write` / `scan`, dev engine, watcher close | `SharedJsCallbackRelease`, `JsCallbackRelease`, callback slots (`parking_lot`)                        |
++| `watcher.run()`                                                 | `Watcher::coordinator_state` (`parking_lot::Mutex`)                                                   |
++| `transformSync`, `resolveTsconfig`, `TsconfigCache`             | oxc_resolver maps and cells; on wasm the async `transform()` tasks use a second resolver (`for_task`) |
++| `this.load` waiters, `ProgressWatch`                            | `parking_lot::Mutex`; reached from the JS thread only through drops                                   |
++| `getCombinedSourcemap`, `sendMagicString`                       | std, but never contended: see `PendingSourcemap` and `TransformPluginContext::pending_sourcemap`      |
++
++`PluginDriver::tx` and `log_hook_tasks` are worker-only today and use `parking_lot` too, so the rule
++"shared state uses `parking_lot`" has no exception to remember.
++
++## Debug marker for blocking calls
++
++`rolldown_utils::js_thread::mark()` runs in the binding's `module_init`, on the thread that loads
++the binding. `js_thread::assert_may_block(what)` panics in debug builds on a marked thread. It sits
++before waits that always block: `rolldown_utils::futures::block_on`, the scan stage's sourcemap
++worker join and the output writer's thread scope. `defer_drop::drain` and the persistent cache's
++flush join are left out: on native they can run on the JS thread by design (design.md, "Known
++gaps"), and on wasm they never wait.
++
++## Tests
++
++- The fork's `wasi_futex_hook` test (wasmtime 35, `-W threads=y -S threads=y`): every primitive
++  waits through the hook.
++- `BindingPluginContext.__testHoldLock(lock)` (debug builds only) makes a blocking worker take every
++  shard of one structure (`moduleInfos`, `moduleSideEffectsOverrides`, `watchFiles`,
++  `transformDependencies`, `fileEmitter`, `cacheRecorder`) and resolves once it holds them. The
++  worker spins until `releaseAfter(ms)` of the result, so it never waits for the JS thread. The test
++  then calls the method on the JS thread and checks that the call waited and gave the right result:
++  - `packages/rolldown/tests/js-thread-locks.test.ts` on native and threaded WASI in Node.
++  - `packages/browser-tests/tests/browser/js-thread-locks.test.ts` in Chromium, where a wait that
++    bypasses the hook traps.
++- `js_thread::tests` checks the marker itself.
++
++## Related
++
++- [design.md](./design.md): the rules and the rejected alternatives
++- [async-runtime](../async-runtime/implementation.md): the `parking_lot_core` patch and the runtime
+diff --git a/packages/browser-tests/tests/browser/js-thread-locks.test.ts b/packages/browser-tests/tests/browser/js-thread-locks.test.ts
+new file mode 100644
+index 0000000000..d733b3c38d
+--- /dev/null
++++ b/packages/browser-tests/tests/browser/js-thread-locks.test.ts
+@@ -0,0 +1,132 @@
++// The sync plugin context methods run on the page's main thread and take locks that the wasm workers
++// also take. Here a worker holds each lock while the main thread calls the method. The main thread
++// may not block, so the call must busy-wait for the worker instead of trapping with "Atomics.wait
++// cannot be called in this context". packages/rolldown/tests/js-thread-locks.test.ts runs the same
++// cases in Node.
++import { expect, test } from 'vitest';
++import type { Plugin } from '@rolldown/browser';
++
++interface LockHold {
++  releaseAfter(ms: number): void;
++}
++
++interface NativeContext {
++  // Debug builds only.
++  __testHoldLock?(lock: string): Promise<LockHold>;
++}
++
++const HOLD_MS = 50;
++
++test('sync plugin context methods busy-wait for a worker that holds their lock', async (ctx) => {
++  const { rolldown } = await import('@rolldown/browser');
++  const files: Record<string, string> = {
++    '/entry.js': "import { dep } from './dep.js';\nconsole.log(dep);\n",
++    '/dep.js': 'export const dep = 1;\n',
++    '/emitted.js': "export default 'emitted';\n",
++  };
++  const waits = new Map<string, number>();
++  let holdUnavailable = false;
++
++  async function whileHeld<T>(context: unknown, lock: string, name: string, call: () => T) {
++    const native = (context as { nativeContext: NativeContext }).nativeContext;
++    if (!native.__testHoldLock) {
++      holdUnavailable = true;
++      return call();
++    }
++    const hold = await native.__testHoldLock(lock);
++    const start = performance.now();
++    hold.releaseAfter(HOLD_MS);
++    const result = call();
++    waits.set(name, performance.now() - start);
++    return result;
++  }
++
++  let chunkRef = '';
++  let assetRef = '';
++  const plugin: Plugin = {
++    name: 'js-thread-locks',
++    resolveId(id, importer) {
++      if (files[id]) return id;
++      const resolved = importer && id.startsWith('./') ? `/${id.slice(2)}` : undefined;
++      return resolved && files[resolved] ? resolved : null;
++    },
++    load(id) {
++      return files[id] ?? null;
++    },
++    async buildStart() {
++      await whileHeld(this, 'watchFiles', 'addWatchFile', () => this.addWatchFile('/watched.txt'));
++      chunkRef = await whileHeld(this, 'fileEmitter', 'emitFile(chunk)', () =>
++        this.emitFile({ type: 'chunk', id: '/emitted.js' }),
++      );
++    },
++    async transform(_code, id) {
++      if (id !== '/entry.js') return;
++      await whileHeld(this, 'transformDependencies', 'transform addWatchFile', () =>
++        this.addWatchFile('/dependency.txt'),
++      );
++    },
++    async buildEnd() {
++      const info = await whileHeld(this, 'moduleInfos', 'getModuleInfo', () =>
++        this.getModuleInfo('/dep.js'),
++      );
++      expect(info?.id).toBe('/dep.js');
++      const ids = await whileHeld(this, 'moduleInfos', 'getModuleIds', () => [
++        ...this.getModuleIds(),
++      ]);
++      expect(ids).toEqual(expect.arrayContaining(['/entry.js', '/dep.js']));
++      const sideEffects = await whileHeld(
++        this,
++        'moduleInfos',
++        'getModuleSideEffects',
++        () => this.getModuleInfo('/dep.js')!.moduleSideEffects,
++      );
++      expect(sideEffects).toBe(true);
++      await whileHeld(this, 'moduleSideEffectsOverrides', 'setModuleSideEffects', () => {
++        info!.moduleSideEffects = 'no-treeshake';
++      });
++      expect(this.getModuleInfo('/dep.js')!.moduleSideEffects).toBe('no-treeshake');
++      assetRef = await whileHeld(this, 'fileEmitter', 'emitFile(asset)', () =>
++        this.emitFile({ type: 'asset', name: 'held.txt', source: 'held' }),
++      );
++      const fileName = await whileHeld(this, 'fileEmitter', 'getFileName', () =>
++        this.getFileName(assetRef),
++      );
++      expect(fileName).toMatch(/^assets\/held-.+\.txt$/);
++      await whileHeld(this, 'fileEmitter', 'emitFile(prebuilt-chunk)', () =>
++        this.emitFile({ type: 'prebuilt-chunk', fileName: 'prebuilt.js', code: 'export {}' }),
++      );
++    },
++  };
++
++  const bundle = await rolldown({ input: '/entry.js', plugins: [plugin] });
++  try {
++    const { output } = await bundle.generate({ format: 'esm' });
++    const fileNames = output.map((file) => file.fileName);
++    expect(fileNames).toEqual(expect.arrayContaining(['entry.js', 'prebuilt.js']));
++    expect(fileNames.some((name) => /^emitted.*\.js$/.test(name))).toBe(true);
++    expect(chunkRef).not.toBe('');
++  } finally {
++    await bundle.close();
++  }
++  if (holdUnavailable) {
++    // A release build of the wasm binding has no `__testHoldLock`.
++    ctx.skip();
++  }
++  expect([...waits.keys()].sort()).toEqual(
++    [
++      'addWatchFile',
++      'emitFile(chunk)',
++      'transform addWatchFile',
++      'getModuleInfo',
++      'getModuleIds',
++      'getModuleSideEffects',
++      'setModuleSideEffects',
++      'emitFile(asset)',
++      'getFileName',
++      'emitFile(prebuilt-chunk)',
++    ].sort(),
++  );
++  for (const [name, waited] of waits) {
++    expect(waited, name).toBeGreaterThanOrEqual(HOLD_MS * 0.8);
++  }
++});
+diff --git a/packages/rolldown/src/binding.cjs b/packages/rolldown/src/binding.cjs
+index b03258af09..bb948cb3f2 100644
+--- a/packages/rolldown/src/binding.cjs
++++ b/packages/rolldown/src/binding.cjs
+@@ -885,6 +885,7 @@ module.exports.BindingRenderedChunk = nativeBinding.BindingRenderedChunk
+ module.exports.BindingRenderedChunkMeta = nativeBinding.BindingRenderedChunkMeta
+ module.exports.BindingRenderedModule = nativeBinding.BindingRenderedModule
+ module.exports.BindingSourceMap = nativeBinding.BindingSourceMap
++module.exports.BindingTestLockHold = nativeBinding.BindingTestLockHold
+ module.exports.BindingTransformPluginContext = nativeBinding.BindingTransformPluginContext
+ module.exports.BindingWatcher = nativeBinding.BindingWatcher
+ module.exports.BindingWatcherBundler = nativeBinding.BindingWatcherBundler
+diff --git a/packages/rolldown/src/binding.d.cts b/packages/rolldown/src/binding.d.cts
+index 1b4af9e79e..9e87ca59e0 100644
+--- a/packages/rolldown/src/binding.d.cts
++++ b/packages/rolldown/src/binding.d.cts
+@@ -2128,6 +2128,11 @@ export declare class BindingPluginContext {
+   setModuleSideEffects(moduleId: string, sideEffects: boolean | 'no-treeshake' | null | undefined, callOption?: (id: string, external: boolean) => boolean | undefined | null): boolean
+   getModuleIds(): Array<string>
+   addWatchFile(file: string): void
++  /**
++   * @internal A worker takes `lock` and keeps it until `releaseAfter` of the result. The promise
++   * resolves once the worker holds it.
++   */
++  __testHoldLock(lock: string): Promise<BindingTestLockHold>
+ }
+ 
+ export declare class BindingRenderedChunk {
+@@ -2179,6 +2184,12 @@ export declare class BindingSourceMap {
+   toUrl(): string
+ }
+ 
++/** @internal Debug builds only. See `BindingPluginContext.__testHoldLock`. */
++export declare class BindingTestLockHold {
++  /** @internal The worker releases the lock `ms` milliseconds from now. */
++  releaseAfter(ms: number): void
++}
++
+ export declare class BindingTransformPluginContext {
+   getCombinedSourcemap(): string
+   inner(): BindingPluginContext
+diff --git a/packages/rolldown/src/rolldown-binding.wasi-browser.js b/packages/rolldown/src/rolldown-binding.wasi-browser.js
+index 74b3e59716..f4bb71a2dd 100644
+--- a/packages/rolldown/src/rolldown-binding.wasi-browser.js
++++ b/packages/rolldown/src/rolldown-binding.wasi-browser.js
+@@ -1546,6 +1546,7 @@ export const BindingRenderedChunk = __napiModule.exports.BindingRenderedChunk
+ export const BindingRenderedChunkMeta = __napiModule.exports.BindingRenderedChunkMeta
+ export const BindingRenderedModule = __napiModule.exports.BindingRenderedModule
+ export const BindingSourceMap = __napiModule.exports.BindingSourceMap
++export const BindingTestLockHold = __napiModule.exports.BindingTestLockHold
+ export const BindingTransformPluginContext = __napiModule.exports.BindingTransformPluginContext
+ export const BindingWatcher = __napiModule.exports.BindingWatcher
+ export const BindingWatcherBundler = __napiModule.exports.BindingWatcherBundler
+diff --git a/packages/rolldown/src/rolldown-binding.wasi.cjs b/packages/rolldown/src/rolldown-binding.wasi.cjs
+index e1b3b8a952..bd5546a853 100644
+--- a/packages/rolldown/src/rolldown-binding.wasi.cjs
++++ b/packages/rolldown/src/rolldown-binding.wasi.cjs
+@@ -1,4 +1,4 @@
+-// napi-rs-artifact-metadata:{"version":2,"rootEntry":"binding.cjs","exports":["BindingRuntimeFlavor","getCurrentThreadTaskHostContractVersion","isCurrentThreadHostRegistrationActive","registerCurrentThreadTaskHost","registerTimerHost","reserveCurrentThreadHostRegistration","unregisterCurrentThreadTaskHost","unregisterTimerHost","LegalCommentsMode","minify","minifySync","Severity","ParseResult","ExportExportNameKind","ExportImportNameKind","ExportLocalNameKind","ImportNameKind","parse","parseSync","rawTransferSupported","ResolverFactory","EnforceExtension","ModuleType","sync","HelperMode","isolatedDeclaration","isolatedDeclarationSync","moduleRunnerTransform","moduleRunnerTransformSync","transform","transformSync","Watcher","BindingBundleEndEventData","BindingBundleErrorEventData","BindingBundler","BindingCallableBuiltinPlugin","BindingChunkingContext","BindingDecodedMap","BindingDevEngine","BindingLoadPluginContext","BindingMagicString","BindingModuleInfo","BindingNormalizedOptions","BindingOutputAsset","BindingOutputChunk","BindingPluginContext","BindingRenderedChunk","BindingRenderedChunkMeta","BindingRenderedModule","BindingSourceMap","BindingTransformPluginContext","BindingWatcher","BindingWatcherBundler","BindingWatcherChangeData","BindingWatcherEvent","TraceSubscriberGuard","TsconfigCache","BindingAttachDebugInfo","BindingBuiltinPluginName","BindingChunkModuleOrderBy","BindingErrorStage","BindingLogLevel","BindingPluginOrder","BindingPropertyReadSideEffects","BindingPropertyWriteSideEffects","BindingRebuildStrategy","collapseSourcemaps","enhancedTransform","enhancedTransformSync","FilterTokenKind","getNativeMemoryStats","getRuntimeCapabilities","initTraceSubscriber","markProcessExiting","resetNativeMemoryStats","resolveTsconfig","shutdownAsyncRuntime","startAsyncRuntime","trackOutputExternalMemory"],"managedRootEntries":["browser.js","binding.cjs","rolldown-binding.wasm","rolldown-binding.debug.wasm"]}
++// napi-rs-artifact-metadata:{"version":2,"rootEntry":"binding.cjs","exports":["BindingRuntimeFlavor","getCurrentThreadTaskHostContractVersion","isCurrentThreadHostRegistrationActive","registerCurrentThreadTaskHost","registerTimerHost","reserveCurrentThreadHostRegistration","unregisterCurrentThreadTaskHost","unregisterTimerHost","LegalCommentsMode","minify","minifySync","Severity","ParseResult","ExportExportNameKind","ExportImportNameKind","ExportLocalNameKind","ImportNameKind","parse","parseSync","rawTransferSupported","ResolverFactory","EnforceExtension","ModuleType","sync","HelperMode","isolatedDeclaration","isolatedDeclarationSync","moduleRunnerTransform","moduleRunnerTransformSync","transform","transformSync","Watcher","BindingBundleEndEventData","BindingBundleErrorEventData","BindingBundler","BindingCallableBuiltinPlugin","BindingChunkingContext","BindingDecodedMap","BindingDevEngine","BindingLoadPluginContext","BindingMagicString","BindingModuleInfo","BindingNormalizedOptions","BindingOutputAsset","BindingOutputChunk","BindingPluginContext","BindingRenderedChunk","BindingRenderedChunkMeta","BindingRenderedModule","BindingSourceMap","BindingTestLockHold","BindingTransformPluginContext","BindingWatcher","BindingWatcherBundler","BindingWatcherChangeData","BindingWatcherEvent","TraceSubscriberGuard","TsconfigCache","BindingAttachDebugInfo","BindingBuiltinPluginName","BindingChunkModuleOrderBy","BindingErrorStage","BindingLogLevel","BindingPluginOrder","BindingPropertyReadSideEffects","BindingPropertyWriteSideEffects","BindingRebuildStrategy","collapseSourcemaps","enhancedTransform","enhancedTransformSync","FilterTokenKind","getNativeMemoryStats","getRuntimeCapabilities","initTraceSubscriber","markProcessExiting","resetNativeMemoryStats","resolveTsconfig","shutdownAsyncRuntime","startAsyncRuntime","trackOutputExternalMemory"],"managedRootEntries":["browser.js","binding.cjs","rolldown-binding.wasm","rolldown-binding.debug.wasm"]}
+ /* eslint-disable */
+ /* auto-generated by NAPI-RS */
+ 
+@@ -2508,6 +2508,7 @@ module.exports.BindingRenderedChunk = __napiModule.exports.BindingRenderedChunk
+ module.exports.BindingRenderedChunkMeta = __napiModule.exports.BindingRenderedChunkMeta
+ module.exports.BindingRenderedModule = __napiModule.exports.BindingRenderedModule
+ module.exports.BindingSourceMap = __napiModule.exports.BindingSourceMap
++module.exports.BindingTestLockHold = __napiModule.exports.BindingTestLockHold
+ module.exports.BindingTransformPluginContext = __napiModule.exports.BindingTransformPluginContext
+ module.exports.BindingWatcher = __napiModule.exports.BindingWatcher
+ module.exports.BindingWatcherBundler = __napiModule.exports.BindingWatcherBundler
+diff --git a/packages/rolldown/src/rolldown-binding.wasi.d.cts b/packages/rolldown/src/rolldown-binding.wasi.d.cts
+index 9ece331b01..9d4b0f8b4b 100644
+--- a/packages/rolldown/src/rolldown-binding.wasi.d.cts
++++ b/packages/rolldown/src/rolldown-binding.wasi.d.cts
+@@ -2123,6 +2123,11 @@ export declare class BindingPluginContext {
+   setModuleSideEffects(moduleId: string, sideEffects: boolean | 'no-treeshake' | null | undefined, callOption?: (id: string, external: boolean) => boolean | undefined | null): boolean
+   getModuleIds(): Array<string>
+   addWatchFile(file: string): void
++  /**
++   * @internal A worker takes `lock` and keeps it until `releaseAfter` of the result. The promise
++   * resolves once the worker holds it.
++   */
++  __testHoldLock(lock: string): Promise<BindingTestLockHold>
+ }
+ 
+ export declare class BindingRenderedChunk {
+@@ -2174,6 +2179,12 @@ export declare class BindingSourceMap {
+   toUrl(): string
+ }
+ 
++/** @internal Debug builds only. See `BindingPluginContext.__testHoldLock`. */
++export declare class BindingTestLockHold {
++  /** @internal The worker releases the lock `ms` milliseconds from now. */
++  releaseAfter(ms: number): void
++}
++
+ export declare class BindingTransformPluginContext {
+   getCombinedSourcemap(): string
+   inner(): BindingPluginContext
+diff --git a/packages/rolldown/src/rolldown-binding.wasip1-browser.js b/packages/rolldown/src/rolldown-binding.wasip1-browser.js
+index d560016ae5..164a884a9b 100644
+--- a/packages/rolldown/src/rolldown-binding.wasip1-browser.js
++++ b/packages/rolldown/src/rolldown-binding.wasip1-browser.js
+@@ -1479,6 +1479,7 @@ export const BindingRenderedChunk = __napiModule.exports.BindingRenderedChunk
+ export const BindingRenderedChunkMeta = __napiModule.exports.BindingRenderedChunkMeta
+ export const BindingRenderedModule = __napiModule.exports.BindingRenderedModule
+ export const BindingSourceMap = __napiModule.exports.BindingSourceMap
++export const BindingTestLockHold = __napiModule.exports.BindingTestLockHold
+ export const BindingTransformPluginContext = __napiModule.exports.BindingTransformPluginContext
+ export const BindingWatcher = __napiModule.exports.BindingWatcher
+ export const BindingWatcherBundler = __napiModule.exports.BindingWatcherBundler
+diff --git a/packages/rolldown/src/rolldown-binding.wasip1.cjs b/packages/rolldown/src/rolldown-binding.wasip1.cjs
+index b4eb6822fa..8f9d539257 100644
+--- a/packages/rolldown/src/rolldown-binding.wasip1.cjs
++++ b/packages/rolldown/src/rolldown-binding.wasip1.cjs
+@@ -1,4 +1,4 @@
+-// napi-rs-artifact-metadata:{"version":2,"rootEntry":"binding.cjs","exports":["BindingRuntimeFlavor","getCurrentThreadTaskHostContractVersion","isCurrentThreadHostRegistrationActive","registerCurrentThreadTaskHost","registerTimerHost","reserveCurrentThreadHostRegistration","unregisterCurrentThreadTaskHost","unregisterTimerHost","LegalCommentsMode","minify","minifySync","Severity","ParseResult","ExportExportNameKind","ExportImportNameKind","ExportLocalNameKind","ImportNameKind","parse","parseSync","rawTransferSupported","ResolverFactory","EnforceExtension","ModuleType","sync","HelperMode","isolatedDeclaration","isolatedDeclarationSync","moduleRunnerTransform","moduleRunnerTransformSync","transform","transformSync","Watcher","BindingBundleEndEventData","BindingBundleErrorEventData","BindingBundler","BindingCallableBuiltinPlugin","BindingChunkingContext","BindingDecodedMap","BindingDevEngine","BindingLoadPluginContext","BindingMagicString","BindingModuleInfo","BindingNormalizedOptions","BindingOutputAsset","BindingOutputChunk","BindingPluginContext","BindingRenderedChunk","BindingRenderedChunkMeta","BindingRenderedModule","BindingSourceMap","BindingTransformPluginContext","BindingWatcher","BindingWatcherBundler","BindingWatcherChangeData","BindingWatcherEvent","TraceSubscriberGuard","TsconfigCache","BindingAttachDebugInfo","BindingBuiltinPluginName","BindingChunkModuleOrderBy","BindingErrorStage","BindingLogLevel","BindingPluginOrder","BindingPropertyReadSideEffects","BindingPropertyWriteSideEffects","BindingRebuildStrategy","collapseSourcemaps","enhancedTransform","enhancedTransformSync","FilterTokenKind","getNativeMemoryStats","getRuntimeCapabilities","initTraceSubscriber","markProcessExiting","resetNativeMemoryStats","resolveTsconfig","shutdownAsyncRuntime","startAsyncRuntime","trackOutputExternalMemory"],"managedRootEntries":["browser.js","binding.cjs","rolldown-binding.wasm","rolldown-binding.debug.wasm"]}
++// napi-rs-artifact-metadata:{"version":2,"rootEntry":"binding.cjs","exports":["BindingRuntimeFlavor","getCurrentThreadTaskHostContractVersion","isCurrentThreadHostRegistrationActive","registerCurrentThreadTaskHost","registerTimerHost","reserveCurrentThreadHostRegistration","unregisterCurrentThreadTaskHost","unregisterTimerHost","LegalCommentsMode","minify","minifySync","Severity","ParseResult","ExportExportNameKind","ExportImportNameKind","ExportLocalNameKind","ImportNameKind","parse","parseSync","rawTransferSupported","ResolverFactory","EnforceExtension","ModuleType","sync","HelperMode","isolatedDeclaration","isolatedDeclarationSync","moduleRunnerTransform","moduleRunnerTransformSync","transform","transformSync","Watcher","BindingBundleEndEventData","BindingBundleErrorEventData","BindingBundler","BindingCallableBuiltinPlugin","BindingChunkingContext","BindingDecodedMap","BindingDevEngine","BindingLoadPluginContext","BindingMagicString","BindingModuleInfo","BindingNormalizedOptions","BindingOutputAsset","BindingOutputChunk","BindingPluginContext","BindingRenderedChunk","BindingRenderedChunkMeta","BindingRenderedModule","BindingSourceMap","BindingTestLockHold","BindingTransformPluginContext","BindingWatcher","BindingWatcherBundler","BindingWatcherChangeData","BindingWatcherEvent","TraceSubscriberGuard","TsconfigCache","BindingAttachDebugInfo","BindingBuiltinPluginName","BindingChunkModuleOrderBy","BindingErrorStage","BindingLogLevel","BindingPluginOrder","BindingPropertyReadSideEffects","BindingPropertyWriteSideEffects","BindingRebuildStrategy","collapseSourcemaps","enhancedTransform","enhancedTransformSync","FilterTokenKind","getNativeMemoryStats","getRuntimeCapabilities","initTraceSubscriber","markProcessExiting","resetNativeMemoryStats","resolveTsconfig","shutdownAsyncRuntime","startAsyncRuntime","trackOutputExternalMemory"],"managedRootEntries":["browser.js","binding.cjs","rolldown-binding.wasm","rolldown-binding.debug.wasm"]}
+ /* eslint-disable */
+ /* auto-generated by NAPI-RS */
+ 
+@@ -1696,6 +1696,7 @@ module.exports.BindingRenderedChunk = __napiModule.exports.BindingRenderedChunk
+ module.exports.BindingRenderedChunkMeta = __napiModule.exports.BindingRenderedChunkMeta
+ module.exports.BindingRenderedModule = __napiModule.exports.BindingRenderedModule
+ module.exports.BindingSourceMap = __napiModule.exports.BindingSourceMap
++module.exports.BindingTestLockHold = __napiModule.exports.BindingTestLockHold
+ module.exports.BindingTransformPluginContext = __napiModule.exports.BindingTransformPluginContext
+ module.exports.BindingWatcher = __napiModule.exports.BindingWatcher
+ module.exports.BindingWatcherBundler = __napiModule.exports.BindingWatcherBundler
+diff --git a/packages/rolldown/src/rolldown-binding.wasip1.d.cts b/packages/rolldown/src/rolldown-binding.wasip1.d.cts
+index 7f3df9915a..bd44accc1c 100644
+--- a/packages/rolldown/src/rolldown-binding.wasip1.d.cts
++++ b/packages/rolldown/src/rolldown-binding.wasip1.d.cts
+@@ -2123,6 +2123,11 @@ export declare class BindingPluginContext {
+   setModuleSideEffects(moduleId: string, sideEffects: boolean | 'no-treeshake' | null | undefined, callOption?: (id: string, external: boolean) => boolean | undefined | null): boolean
+   getModuleIds(): Array<string>
+   addWatchFile(file: string): void
++  /**
++   * @internal A worker takes `lock` and keeps it until `releaseAfter` of the result. The promise
++   * resolves once the worker holds it.
++   */
++  __testHoldLock(lock: string): Promise<BindingTestLockHold>
+ }
+ 
+ export declare class BindingRenderedChunk {
+@@ -2174,6 +2179,12 @@ export declare class BindingSourceMap {
+   toUrl(): string
+ }
+ 
++/** @internal Debug builds only. See `BindingPluginContext.__testHoldLock`. */
++export declare class BindingTestLockHold {
++  /** @internal The worker releases the lock `ms` milliseconds from now. */
++  releaseAfter(ms: number): void
++}
++
+ export declare class BindingTransformPluginContext {
+   getCombinedSourcemap(): string
+   inner(): BindingPluginContext
+diff --git a/packages/rolldown/tests/js-thread-locks.test.ts b/packages/rolldown/tests/js-thread-locks.test.ts
+new file mode 100644
+index 0000000000..0f4fe6da4e
+--- /dev/null
++++ b/packages/rolldown/tests/js-thread-locks.test.ts
+@@ -0,0 +1,205 @@
++// The sync plugin context methods run on the JS thread and take locks that workers also take. Here
++// a worker holds each lock while the JS thread calls the method, so the call must wait for the
++// worker and still give the right result. In a browser page that wait must be a busy-wait; the same
++// cases run there in packages/browser-tests.
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { importRolldownBinding } from '@tests/load-binding';
++import { isSingleThread } from '@tests/runtime-flavor';
++import { rolldown } from 'rolldown';
++import type { Plugin } from 'rolldown';
++import { afterEach, beforeEach, expect, test } from 'vitest';
++
++interface LockHold {
++  releaseAfter(ms: number): void;
++}
++
++interface NativeContext {
++  __testHoldLock(lock: string): Promise<LockHold>;
++  markNotCacheable(reason: string): void;
++}
++
++// `__testHoldLock` exists in debug builds only. A CurrentThread runtime has no worker to hold it.
++const canHoldLocks =
++  typeof (await importRolldownBinding()).BindingTestLockHold === 'function' && !isSingleThread;
++
++const HOLD_MS = 50;
++
++/** Runs `call` on the JS thread while a worker holds `lock` for `HOLD_MS` more milliseconds. */
++async function whileHeld<T>(
++  waits: Map<string, number>,
++  context: unknown,
++  lock: string,
++  name: string,
++  call: () => T,
++): Promise<T> {
++  const native = (context as { nativeContext: NativeContext }).nativeContext;
++  const hold = await native.__testHoldLock(lock);
++  const start = performance.now();
++  hold.releaseAfter(HOLD_MS);
++  const result = call();
++  waits.set(name, performance.now() - start);
++  return result;
++}
++
++function expectEveryCallWaited(waits: Map<string, number>, names: string[]) {
++  expect([...waits.keys()].sort()).toEqual([...names].sort());
++  for (const [name, waited] of waits) {
++    expect(waited, name).toBeGreaterThanOrEqual(HOLD_MS * 0.8);
++  }
++}
++
++let root: string;
++
++beforeEach(() => {
++  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rolldown-js-thread-locks-')));
++});
++
++afterEach(() => {
++  fs.rmSync(root, { recursive: true, force: true });
++});
++
++test.runIf(canHoldLocks)(
++  'sync plugin context methods wait for a worker that holds their lock',
++  async () => {
++    const waits = new Map<string, number>();
++    const watched = path.join(root, 'watched.txt');
++    const dependency = path.join(root, 'dependency.txt');
++    const entry = path.join(root, 'entry.js');
++    const dep = path.join(root, 'dep.js');
++    fs.writeFileSync(entry, `import { dep } from './dep.js';\nconsole.log(dep);\n`);
++    fs.writeFileSync(dep, `export const dep = 1;\n`);
++    let chunkRef = '';
++    let assetRef = '';
++    let prebuiltRef = '';
++    let chunkFileName = '';
++    const plugin: Plugin = {
++      name: 'js-thread-locks',
++      resolveId(id) {
++        if (id === 'emitted') return '\0emitted';
++      },
++      load(id) {
++        if (id === '\0emitted') return `export default 'emitted';`;
++      },
++      async buildStart() {
++        await whileHeld(waits, this, 'watchFiles', 'addWatchFile', () =>
++          this.addWatchFile(watched),
++        );
++        chunkRef = await whileHeld(waits, this, 'fileEmitter', 'emitFile(chunk)', () =>
++          this.emitFile({ type: 'chunk', id: 'emitted' }),
++        );
++      },
++      async transform(_code, id) {
++        if (id !== entry) return;
++        await whileHeld(waits, this, 'transformDependencies', 'transform addWatchFile', () =>
++          this.addWatchFile(dependency),
++        );
++      },
++      async buildEnd() {
++        const info = await whileHeld(waits, this, 'moduleInfos', 'getModuleInfo', () =>
++          this.getModuleInfo(dep),
++        );
++        expect(info?.id).toBe(dep);
++        const ids = await whileHeld(waits, this, 'moduleInfos', 'getModuleIds', () => [
++          ...this.getModuleIds(),
++        ]);
++        expect(ids).toEqual(expect.arrayContaining([entry, dep]));
++        const sideEffects = await whileHeld(
++          waits,
++          this,
++          'moduleInfos',
++          'getModuleSideEffects',
++          () => this.getModuleInfo(dep)!.moduleSideEffects,
++        );
++        expect(sideEffects).toBe(true);
++        await whileHeld(waits, this, 'moduleSideEffectsOverrides', 'setModuleSideEffects', () => {
++          info!.moduleSideEffects = 'no-treeshake';
++        });
++        expect(this.getModuleInfo(dep)!.moduleSideEffects).toBe('no-treeshake');
++        assetRef = await whileHeld(waits, this, 'fileEmitter', 'emitFile(asset)', () =>
++          this.emitFile({ type: 'asset', name: 'held.txt', source: 'held' }),
++        );
++        const fileName = await whileHeld(waits, this, 'fileEmitter', 'getFileName', () =>
++          this.getFileName(assetRef),
++        );
++        expect(fileName).toMatch(/^assets\/held-.+\.txt$/);
++        prebuiltRef = await whileHeld(waits, this, 'fileEmitter', 'emitFile(prebuilt-chunk)', () =>
++          this.emitFile({ type: 'prebuilt-chunk', fileName: 'prebuilt.js', code: 'export {}' }),
++        );
++      },
++      generateBundle() {
++        chunkFileName = this.getFileName(chunkRef);
++        expect(this.getFileName(prebuiltRef)).toBe('prebuilt.js');
++      },
++    };
++
++    const bundle = await rolldown({ input: entry, cwd: root, plugins: [plugin] });
++    try {
++      const { output } = await bundle.generate({ format: 'esm' });
++      expect(output.map((file) => file.fileName)).toEqual(
++        expect.arrayContaining([chunkFileName, 'prebuilt.js']),
++      );
++      expect(chunkFileName).toMatch(/emitted.*\.js$/);
++      expect(output.find((file) => file.type === 'asset')?.fileName).toMatch(/held-.+\.txt$/);
++      expect(await bundle.watchFiles).toEqual(expect.arrayContaining([watched, dependency]));
++    } finally {
++      await bundle.close();
++    }
++    expectEveryCallWaited(waits, [
++      'addWatchFile',
++      'emitFile(chunk)',
++      'transform addWatchFile',
++      'getModuleInfo',
++      'getModuleIds',
++      'getModuleSideEffects',
++      'setModuleSideEffects',
++      'emitFile(asset)',
++      'getFileName',
++      'emitFile(prebuilt-chunk)',
++    ]);
++  },
++);
++
++test.runIf(canHoldLocks)(
++  'persistent cache recording waits for a worker that holds the recorder',
++  async () => {
++    const waits = new Map<string, number>();
++    const main = path.join(root, 'main.js');
++    fs.writeFileSync(main, 'console.log(1);\n');
++    // An old `mtime`, so the persistent cache records the module.
++    const old = new Date(Date.now() - 10_000);
++    fs.utimesSync(main, old, old);
++    const plugin: Plugin = {
++      name: 'js-thread-locks-recorder',
++      load: {
++        cache: true,
++        async handler(id) {
++          if (id !== main) return;
++          const native = (this as unknown as { nativeContext: NativeContext }).nativeContext;
++          await whileHeld(waits, this, 'cacheRecorder', 'recordLog', () => this.info('recorded'));
++          await whileHeld(waits, this, 'cacheRecorder', 'markNotCacheable', () =>
++            native.markNotCacheable('test'),
++          );
++        },
++      },
++    };
++    const logs: string[] = [];
++    const bundle = await rolldown({
++      input: main,
++      cwd: root,
++      plugins: [plugin],
++      experimental: { cache: { dir: path.join(root, 'cache') } },
++      onLog(_level, log) {
++        logs.push(log.message);
++      },
++    });
++    try {
++      await bundle.generate({ format: 'esm' });
++    } finally {
++      await bundle.close();
++    }
++    expect(logs).toEqual(expect.arrayContaining([expect.stringContaining('recorded')]));
++    expectEveryCallWaited(waits, ['recordLog', 'markNotCacheable']);
++  },
++);
