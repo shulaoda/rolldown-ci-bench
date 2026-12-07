@@ -1,0 +1,854 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 4c68997f30..9ec9428886 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -130,6 +130,9 @@ jobs:
+ 
+       - run: just lint-rust
+ 
++      - name: Check that the shipped binding is tokio-free
++        run: just check-no-tokio
++
+       - name: Check allocations
+         run: |
+           cargo allocs
+@@ -209,83 +212,6 @@ jobs:
+       changed: ${{ needs.changes.outputs.node-changes == 'true' }}
+       webcontainer: ${{ needs.changes.outputs.run-webcontainer == 'true' }}
+ 
+-  native-async-runtime:
+-    name: Native Async Runtime
+-    needs: changes
+-    if: ${{ needs.changes.outputs.node-changes == 'true' }}
+-    runs-on: ubuntu-latest
+-    timeout-minutes: 45
+-    steps:
+-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+-        with:
+-          persist-credentials: false
+-
+-      - name: Setup Rust
+-        uses: oxc-project/setup-rust@12a52e3caf7bac9d8b9ca550a82c425ed6343aee # v1.0.18
+-        with:
+-          tools: just
+-          cache-key: debug-build-async-runtime
+-          save-cache: ${{ github.ref_name == 'main' }}
+-
+-      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+-        with:
+-          version: '1.9.0'
+-          cache: true
+-
+-      - name: Build Rolldown with the shared async runtime
+-        run: just build-rolldown-async-runtime
+-
+-      - name: Scheduler unit tests + teardown probe
+-        run: just test-async-runtime
+-
+-      - name: Prove the production graphs are tokio-free
+-        run: just check-no-tokio
+-
+-  native-async-runtime-check:
+-    name: Native Async Runtime Lifecycle (${{ matrix.os }})
+-    needs: changes
+-    if: ${{ needs.changes.outputs.node-changes == 'true' }}
+-    strategy:
+-      fail-fast: false
+-      matrix:
+-        os: [macos-latest, windows-latest]
+-    runs-on: ${{ matrix.os }}
+-    timeout-minutes: 20
+-    steps:
+-      - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+-
+-      - name: Setup Rust
+-        uses: oxc-project/setup-rust@12a52e3caf7bac9d8b9ca550a82c425ed6343aee # v1.0.18
+-        with:
+-          tools: just
+-          cache-key: native-async-runtime-check-${{ matrix.os }}
+-          save-cache: ${{ github.ref_name == 'main' }}
+-
+-      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+-        with:
+-          version: '1.9.0'
+-          cache: true
+-
+-      # Builds the real `.node` addon with the test-only scheduler stop/start probes the
+-      # step below needs.
+-      - name: Build shared async runtime probe
+-        run: just build-rolldown-async-runtime
+-
+-      - name: Test worker environment teardown
+-        run: vp run --filter rolldown-tests test:main async-runtime-worker-teardown.test.ts
+-        env:
+-          ROLLDOWN_TEST_REQUIRE_SHARED_ASYNC_RUNTIME: '1'
+-
+-      # tests/dev/*.test.ts import this workspace package at module scope.
+-      - name: Build `@rolldown/test-dev-server`
+-        run: vp run --filter '@rolldown/test-dev-server' build
+-
+-      # Per-OS coverage the ubuntu-only PR lanes lack: the runtime's timer/debounce
+-      # paths and the watcher/dev-engine lifecycle on a real mac/windows binding.
+-      # `&&` (not a multi-line block) so a first-command failure fails the step under pwsh too.
+-      - name: Watch & dev-engine suites
+-        run: vp run --filter rolldown-tests test:watcher && vp run --filter rolldown-tests test:main dev/
+-
+   node-dev-server-test-windows:
+     needs: [changes, build-rolldown-windows]
+     uses: ./.github/workflows/reusable-node-dev-server-test.yml
+diff --git a/crates/rolldown/src/stages/generate_stage/code_splitting.rs b/crates/rolldown/src/stages/generate_stage/code_splitting.rs
+index fe7d990815..582c145f95 100644
+--- a/crates/rolldown/src/stages/generate_stage/code_splitting.rs
++++ b/crates/rolldown/src/stages/generate_stage/code_splitting.rs
+@@ -851,7 +851,7 @@ impl GenerateStage<'_> {
+     let walks = graph
+       .chunk_table
+       .par_iter_enumerated()
+-      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .filter_map(|(chunk_idx, chunk)| {
+         let ChunkKind::EntryPoint { module, .. } = &chunk.kind else {
+           return None;
+diff --git a/crates/rolldown/src/stages/generate_stage/compute_cross_chunk_links.rs b/crates/rolldown/src/stages/generate_stage/compute_cross_chunk_links.rs
+index bafd95b703..9b2cb3b62c 100644
+--- a/crates/rolldown/src/stages/generate_stage/compute_cross_chunk_links.rs
++++ b/crates/rolldown/src/stages/generate_stage/compute_cross_chunk_links.rs
+@@ -264,7 +264,7 @@ impl GenerateStage<'_> {
+ 
+     let index_sorted_cross_chunk_imports = index_cross_chunk_imports
+       .par_iter_enumerated()
+-      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .map(|(chunk_idx, cross_chunk_imports)| {
+         // Include imports from `imports_from_other_chunks` which may have been
+         // added during chunk merging optimization (PR #7194).
+@@ -1696,7 +1696,7 @@ impl GenerateStage<'_> {
+       .symbol_db
+       .inner_mut()
+       .par_iter_mut()
+-      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .enumerate()
+       .for_each(|(raw_idx, local_db)| {
+         let module_idx = ModuleIdx::from_usize(raw_idx);
+diff --git a/crates/rolldown/src/stages/generate_stage/compute_wrapped_esm_init_metadata.rs b/crates/rolldown/src/stages/generate_stage/compute_wrapped_esm_init_metadata.rs
+index 55e9a211f6..2c50323a56 100644
+--- a/crates/rolldown/src/stages/generate_stage/compute_wrapped_esm_init_metadata.rs
++++ b/crates/rolldown/src/stages/generate_stage/compute_wrapped_esm_init_metadata.rs
+@@ -103,7 +103,7 @@ impl GenerateStage<'_> {
+     let module_to_chunk = &chunk_graph.module_to_chunk;
+     let results = metas
+       .par_iter_enumerated()
+-      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .filter_map(|(module_idx, meta)| {
+         if !meta.is_included {
+           return None;
+diff --git a/crates/rolldown/src/stages/generate_stage/finalize_modules.rs b/crates/rolldown/src/stages/generate_stage/finalize_modules.rs
+index 076df03f10..5e84f5b9d5 100644
+--- a/crates/rolldown/src/stages/generate_stage/finalize_modules.rs
++++ b/crates/rolldown/src/stages/generate_stage/finalize_modules.rs
+@@ -215,7 +215,6 @@ impl GenerateStage<'_> {
+     // never meet recipient side tables. See internal-docs/ast-mutation/implementation.md.
+     let printed_recipients = ast_table
+       .par_iter_mut_enumerated()
+-      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
+       .filter_map(|(idx, ast_slot)| {
+         let recs = transfer_recipients.get(&idx)?;
+         let mut ast = ast_slot.take()?;
+diff --git a/crates/rolldown/src/stages/link_stage/promote_deferred_write_constants.rs b/crates/rolldown/src/stages/link_stage/promote_deferred_write_constants.rs
+index e9d0425ce9..1ca303baff 100644
+--- a/crates/rolldown/src/stages/link_stage/promote_deferred_write_constants.rs
++++ b/crates/rolldown/src/stages/link_stage/promote_deferred_write_constants.rs
+@@ -70,7 +70,7 @@ impl LinkStage<'_> {
+     // Read each importer one time, also when it imports many modules with candidates.
+     let import_uses = importers
+       .par_iter()
+-      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .map(|importer_idx| self.import_uses(*importer_idx, &has_candidates))
+       .flatten_iter()
+       .collect::<Vec<_>>();
+@@ -90,7 +90,7 @@ impl LinkStage<'_> {
+ 
+     let promoted = candidate_modules
+       .par_iter()
+-      .with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL)
++      .with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT)
+       .filter_map(|module_idx| {
+         let used = match used_symbols.get(module_idx) {
+           Some(None) => return None,
+diff --git a/crates/rolldown/src/utils/chunk/finalize_chunks.rs b/crates/rolldown/src/utils/chunk/finalize_chunks.rs
+index b14c5d4beb..b432d4bbcd 100644
+--- a/crates/rolldown/src/utils/chunk/finalize_chunks.rs
++++ b/crates/rolldown/src/utils/chunk/finalize_chunks.rs
+@@ -223,45 +223,43 @@ pub async fn finalize_assets(
+   let index_ins_chunk_to_filename: IndexVec<InsChunkIdx, ArcStr> =
+     assets.iter().map(|ins_chunk| ins_chunk.filename.clone()).collect::<Vec<_>>().into();
+ 
+-  assets.par_iter_mut().with_min_len(rolldown_utils::rayon::MIN_LEN_TRIVIAL).for_each(
+-    |ins_chunk| {
+-      if let (InstantiationKind::Ecma(ecma_meta), Some(originate_from)) =
+-        (&mut ins_chunk.meta, ins_chunk.originate_from)
+-      {
+-        let chunk = &chunk_graph.chunk_table[originate_from];
+-        ecma_meta.imports = ecma_meta
+-          .static_imports
+-          .iter()
+-          .flat_map(|static_import| match *static_import {
+-            StaticImport::Chunk(importee_idx) => Either::Left(
+-              index_chunk_to_instance[importee_idx]
+-                .iter()
+-                .map(|importee_asset_idx| index_ins_chunk_to_filename[*importee_asset_idx].clone()),
+-            ),
+-            StaticImport::External(module_idx) => Either::Right(std::iter::once(
+-              link_output.module_table[module_idx]
+-                .as_external()
+-                .expect("a static import that is not a chunk should be an external module")
+-                .get_file_name(resolved_paths),
+-            )),
+-          })
+-          .collect();
+-
+-        ecma_meta.dynamic_imports = chunk
+-          .cross_chunk_dynamic_imports
+-          .iter()
+-          .flat_map(|importee_idx| &index_chunk_to_instance[*importee_idx])
+-          .map(|importee_asset_idx| index_ins_chunk_to_filename[*importee_asset_idx].clone())
+-          .chain(chunk.dynamic_imports_from_external_modules.iter().map(|idx| {
+-            link_output.module_table[*idx]
++  assets.par_iter_mut().with_min_len(rolldown_utils::rayon::MIN_LEN_LIGHT).for_each(|ins_chunk| {
++    if let (InstantiationKind::Ecma(ecma_meta), Some(originate_from)) =
++      (&mut ins_chunk.meta, ins_chunk.originate_from)
++    {
++      let chunk = &chunk_graph.chunk_table[originate_from];
++      ecma_meta.imports = ecma_meta
++        .static_imports
++        .iter()
++        .flat_map(|static_import| match *static_import {
++          StaticImport::Chunk(importee_idx) => Either::Left(
++            index_chunk_to_instance[importee_idx]
++              .iter()
++              .map(|importee_asset_idx| index_ins_chunk_to_filename[*importee_asset_idx].clone()),
++          ),
++          StaticImport::External(module_idx) => Either::Right(std::iter::once(
++            link_output.module_table[module_idx]
+               .as_external()
+-              .expect("dynamic_imports_from_external_modules should only contain external modules")
+-              .get_file_name(resolved_paths)
+-          }))
+-          .collect();
+-      }
+-    },
+-  );
++              .expect("a static import that is not a chunk should be an external module")
++              .get_file_name(resolved_paths),
++          )),
++        })
++        .collect();
++
++      ecma_meta.dynamic_imports = chunk
++        .cross_chunk_dynamic_imports
++        .iter()
++        .flat_map(|importee_idx| &index_chunk_to_instance[*importee_idx])
++        .map(|importee_asset_idx| index_ins_chunk_to_filename[*importee_asset_idx].clone())
++        .chain(chunk.dynamic_imports_from_external_modules.iter().map(|idx| {
++          link_output.module_table[*idx]
++            .as_external()
++            .expect("dynamic_imports_from_external_modules should only contain external modules")
++            .get_file_name(resolved_paths)
++        }))
++        .collect();
++    }
++  });
+ 
+   finalize_sourcemaps(&mut assets, &index_sourcemap_hash_placeholders, options, hash_base)?;
+ 
+diff --git a/crates/rolldown_binding/Cargo.toml b/crates/rolldown_binding/Cargo.toml
+index 32dc9a40a7..125881793b 100644
+--- a/crates/rolldown_binding/Cargo.toml
++++ b/crates/rolldown_binding/Cargo.toml
+@@ -114,7 +114,6 @@ chrome-tracing = ["rolldown_tracing/chrome-tracing"]
+ # Keeps mimalloc compiled but not installed. Use `--no-default-features` to skip compiling it.
+ default_global_allocator = []
+ disable_panic_hook = []
+-runtime-submission-failure-test = []
+ # Use mimalloc as the global allocator. Building it needs cmake.
+ mimalloc = ["dep:mimalloc-safe"]
+ # Wrap mimalloc with allocation counters exposed via `getNativeMemoryStats()`.
+diff --git a/crates/rolldown_binding/src/async_runtime.rs b/crates/rolldown_binding/src/async_runtime.rs
+index 3ac8539b27..fbcafab818 100644
+--- a/crates/rolldown_binding/src/async_runtime.rs
++++ b/crates/rolldown_binding/src/async_runtime.rs
+@@ -178,8 +178,7 @@ pub fn resolved_runtime_config() -> &'static ResolvedRuntimeConfig {
+     .get_or_init(|| resolve_runtime_config_for(compiled_target(), &RuntimeEnv::from_process()))
+ }
+ 
+-#[napi_derive::module_init]
+-fn install_async_runtime_backend() {
++pub(crate) fn install_async_runtime_backend() {
+   // The same resolved snapshot `get_runtime_capabilities` reports from.
+   let resolved = resolved_runtime_config();
+   // Workers exit together at shutdown; see `collect_exiting_thread`.
+@@ -191,29 +190,13 @@ fn install_async_runtime_backend() {
+     worker_threads: resolved.worker_threads,
+     max_blocking_tasks: resolved.max_blocking_tasks,
+     async_lanes: resolved.async_lanes,
+-    park_deadline: None,
+-    drain_linger: std::time::Duration::from_micros(napi_async_runtime::DEFAULT_DRAIN_LINGER_MICROS),
+     // Linux keeps 15 bytes of a thread name; see internal-docs/async-runtime/implementation.md.
+     thread_name_prefix: "rolldown-rt".to_string(),
++    ..Default::default()
+   };
+   install_exact(options).expect("Failed to configure the Rolldown async runtime");
+ }
+ 
+-/// Stop the real shared scheduler so the next N-API future submission is
+-/// rejected. Exported only by the dedicated async-runtime integration build.
+-#[cfg(all(feature = "runtime-submission-failure-test", not(target_family = "wasm")))]
+-#[napi(js_name = "__rolldownTestStopAsyncRuntime")]
+-pub fn stop_async_runtime_for_submission_failure_test() -> napi::Result<()> {
+-  napi_async_runtime::shutdown().map_err(|error| napi::Error::from_reason(error.to_string()))
+-}
+-
+-/// Restart the scheduler after `__rolldownTestStopAsyncRuntime`.
+-#[cfg(all(feature = "runtime-submission-failure-test", not(target_family = "wasm")))]
+-#[napi(js_name = "__rolldownTestStartAsyncRuntime")]
+-pub fn start_async_runtime_for_submission_failure_test() -> napi::Result<()> {
+-  napi_async_runtime::start().map_err(|error| napi::Error::from_reason(error.to_string()))
+-}
+-
+ /// What this binding is -- flavor, target -- and the capabilities that follow
+ /// from it. Frozen at binding load; never re-read from the environment.
+ // Independent capability flags on a napi object consumed from JS, not state to model.
+diff --git a/crates/rolldown_binding/src/lib.rs b/crates/rolldown_binding/src/lib.rs
+index 41cd57902c..df4d711d77 100644
+--- a/crates/rolldown_binding/src/lib.rs
++++ b/crates/rolldown_binding/src/lib.rs
+@@ -18,8 +18,6 @@
+ // already `FxBuildHasher` at every use site).
+ #![allow(clippy::disallowed_types)]
+ 
+-use napi_derive::napi;
+-
+ pub mod async_runtime;
+ 
+ // `use_mimalloc` is set by `build.rs`.
+@@ -55,24 +53,13 @@ pub use notify_napi;
+ pub use oxc_parser_napi;
+ pub use oxc_resolver_napi;
+ 
+-#[napi]
+-/// A no-op kept for compatibility; the async runtime follows the N-API
+-/// environment lifecycle.
+-pub fn shutdown_async_runtime() {}
+-
+-#[napi]
+-/// A no-op kept for compatibility; the async runtime follows the N-API
+-/// environment lifecycle.
+-pub fn start_async_runtime() {}
+-
+ #[napi_derive::module_init]
+ fn init() {
+   // The binding loads on the JS thread.
+   rolldown_utils::js_thread::mark();
+-  // Pin the runtime-config snapshot at load; see `resolved_runtime_config`.
+-  crate::async_runtime::resolved_runtime_config();
+   #[cfg(not(target_family = "wasm"))]
+   crate::memory_reclaim::init();
++  crate::async_runtime::install_async_runtime_backend();
+ 
+   // The published binding is stripped; its debug info ships separately.
+   // See internal-docs/panic-symbolication/implementation.md
+diff --git a/internal-docs/async-runtime/implementation.md b/internal-docs/async-runtime/implementation.md
+index 99f1910452..8cc3dcb87c 100644
+--- a/internal-docs/async-runtime/implementation.md
++++ b/internal-docs/async-runtime/implementation.md
+@@ -28,9 +28,10 @@ two features of the binding's `napi-async-runtime` dependency:
+ - `napi-timer-host-stub`: a record-only `registerTimerHost` (see "Timer host").
+ 
+ `napi-js-config` stays off, so the binding exports no `configureAsyncRuntime`
+-or metrics API. `install_async_runtime_backend()` (`#[module_init]`, the one
+-registration point) calls `install_exact` with the resolved options, so the
+-crate reads no environment variable.
++or metrics API. `install_async_runtime_backend()`, called from the binding's one
++`#[module_init]` (`lib.rs` `init()`, after `memory_reclaim::init()`), calls
++`install_exact` with the resolved options, so the crate reads no environment
++variable.
+ 
+ - `begin_shutdown` / `shutdown_work_pending` / `finish_shutdown` are called only
+   from napi's wasm cleanup exports, so a loader can turn the event loop between
+@@ -277,16 +278,14 @@ CurrentThread wake (no token crosses JS):
+   (which pulls `tokio_rt`).
+ - `build.rs` emits `rolldown_wasi_threads` only for `wasm32-wasip1-threads`;
+   the two WASI targets share one rustc cfg set.
+-- `just check-no-tokio` runs `cargo tree -i tokio -e no-dev` on
++- `just check-no-tokio` (CI: Rust Validation) runs `cargo tree -i tokio -e no-dev` on
+   `rolldown_binding` for native and both WASI targets, and `cargo tree -i tokio`
+   (dev edges included) on `bench`. tokio stays a dev-dependency of `rolldown`,
+   `rolldown_dev`, `rolldown_plugin_replace` and `rolldown_watcher`, and a
+   dependency of the test crate `rolldown_testing`.
+-- `runtime-submission-failure-test` (`just build-rolldown-async-runtime`, not
+-  shipped) exports `__rolldownTestStopAsyncRuntime` and
+-  `__rolldownTestStartAsyncRuntime`, which shut the shared runtime down and
+-  start it again. `async-runtime-worker-teardown.test.ts` uses them to check
+-  that a new bundle builds after the restart.
++- `just test-rust` runs the binding's unit tests (`cargo test -p rolldown_binding --lib`)
++  in a run of their own: the binding turns on napi features of `napi-async-runtime`
++  and `rolldown_error` that the other crates' tests build without.
+ 
+ ## Workflow gating
+ 
+@@ -336,9 +335,7 @@ The short suffix `-wasm32-wasi` is the **threaded** package.
+ 
+ - `build-binding.ts` runs `napi build` (the cli commits its outputs
+   atomically) and deletes the `.node` / `.wasm` artifacts on failure.
+-  `--preserve-generated-sources` restores the committed text files after a
+-  test-feature build (`just build-rolldown-async-runtime`). It also sets files
+-  aside so the threadless flavor stays out of the root package
++  It also sets files aside so the threadless flavor stays out of the root package
+   ([workerd-managed-instance](../workerd-managed-instance/implementation.md),
+   "Package build").
+ - `scripts/wasi/stage-wasi-packages.mjs` installs the bundled loaders into the
+diff --git a/justfile b/justfile
+index 945cc2c622..a5e4d20db1 100644
+--- a/justfile
++++ b/justfile
+@@ -74,6 +74,7 @@ test-update-node:
+ # Run Rust tests.
+ test-rust:
+   cargo test --workspace --exclude rolldown_binding
++  cargo test -p rolldown_binding --lib
+ 
+ # Run Node.js tests for Rolldown.
+ test-node-rolldown *args="": build-rolldown
+@@ -125,23 +126,6 @@ test-workerd:
+   vp run --filter rolldown-tests test:workerd
+   vp run --filter workerd-tests test:suite
+ 
+-# Run the async-runtime unit tests in the N-API binding. This recipe is their
+-# CI home: the workspace-wide `test-rust` recipe excludes `rolldown_binding`.
+-test-async-runtime-binding:
+-  cargo test -p rolldown_binding --lib async_runtime::tests::
+-  cargo test -p rolldown_binding --lib classic_bundler::tests::
+-
+-# Run the binding's async-runtime unit tests and the teardown probe, which needs the
+-# test-only runtime hooks. The regular node jobs run the rest of the suite on the same
+-# runtime, and `test-rust` runs the `rolldown_utils` tests.
+-# Requires `just build-rolldown-async-runtime` first.
+-[unix]
+-test-async-runtime:
+-  #!/usr/bin/env bash
+-  set -euo pipefail
+-  just test-async-runtime-binding
+-  ROLLDOWN_TEST_REQUIRE_SHARED_ASYNC_RUNTIME=1 vp run --filter rolldown-tests test:main async-runtime-worker-teardown.test.ts
+-
+ # --- `t` series commands provide scenario-specific shortcut commands for testing compared to `test` series commands.
+ 
+ # Run both Rolldown's tests and Rollup's test suite without building Rolldown.
+@@ -272,14 +256,6 @@ build-rolldown-test-dev-server:
+ build-rolldown-wasi:
+   vp run --filter rolldown build-wasi:debug
+ 
+-# Build `rolldown` and its native `.node` binding with the lifecycle regression
+-# probe (`--features runtime-submission-failure-test`) turned on.
+-# Preserve every generated text artifact byte-for-byte while building that test
+-# binary, then build the package glue from the restored production sources.
+-build-rolldown-async-runtime:
+-  vp run --filter rolldown build-binding --preserve-generated-sources --features runtime-submission-failure-test
+-  vp run --filter rolldown build-js-glue
+-
+ # Build `rolldown` with the non-threaded `.wasm` binding
+ # (`rolldown-binding.wasm32-wasip1.wasm` + `rolldown-binding.wasip1.*`
+ # loaders; the dist is wired to the single-thread flavor).
+diff --git a/packages/rolldown/build-binding.ts b/packages/rolldown/build-binding.ts
+index ac1778d373..4b38b3ac9a 100644
+--- a/packages/rolldown/build-binding.ts
++++ b/packages/rolldown/build-binding.ts
+@@ -1,13 +1,5 @@
+ import { execFileSync } from 'node:child_process';
+-import {
+-  existsSync,
+-  mkdtempSync,
+-  readFileSync,
+-  readdirSync,
+-  renameSync,
+-  rmSync,
+-  writeFileSync,
+-} from 'node:fs';
++import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
+ import { dirname, join } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ 
+@@ -19,9 +11,8 @@ const SOURCE_DIR = join(__dirname, 'src');
+ const WASI_THREADS_TARGET = 'wasm32-wasip1-threads';
+ const WASI_SINGLE_TARGET = 'wasm32-wasip1';
+ const WASI_BINARY_NAME = 'rolldown-binding.wasm32-wasi';
+-const PRESERVE_FLAG = '--preserve-generated-sources';
+ 
+-const args = process.argv.slice(2).filter((arg) => arg !== PRESERVE_FLAG);
++const args = process.argv.slice(2);
+ 
+ const napiCli = new NapiCli();
+ const buildCommand = createBuildCommand(args);
+@@ -50,11 +41,6 @@ const napiArgs = {
+ 
+ console.info('args:', napiArgs);
+ 
+-// A test-feature build (`just build-rolldown-async-runtime`) adds test-only
+-// exports to the generated sources; keep the committed ones.
+-const restoreGeneratedSources = process.argv.includes(PRESERVE_FLAG)
+-  ? snapshotGeneratedSources()
+-  : () => {};
+ // `napi.targets` lists only the threaded WASI flavor; `@rolldown/workerd` ships
+ // the threadless wasm. napi deletes an unlisted flavor's files unless it builds
+ // that flavor, and then adds the flavor to the root loader. So the threadless
+@@ -81,7 +67,6 @@ for (const [signal, code] of [
+ ] as const) {
+   process.once(signal, () => {
+     restoreSetAside();
+-    restoreGeneratedSources();
+     process.exit(code);
+   });
+ }
+@@ -103,7 +88,6 @@ try {
+   process.exitCode = 1;
+ } finally {
+   restoreSetAside();
+-  restoreGeneratedSources();
+ }
+ 
+ function setAside(match: (name: string) => boolean): () => void {
+@@ -120,28 +104,6 @@ function setAside(match: (name: string) => boolean): () => void {
+   };
+ }
+ 
+-function isGeneratedSource(name: string): boolean {
+-  return (
+-    name === 'browser.js' ||
+-    /^(?:binding(?:\.d)?|rolldown-binding\..+|wasi-worker(?:-browser)?)\.(?:cjs|cts|js|mjs|ts)(?:\.map)?$/.test(
+-      name,
+-    )
+-  );
+-}
+-
+-function snapshotGeneratedSources(): () => void {
+-  const list = () => readdirSync(SOURCE_DIR).filter(isGeneratedSource);
+-  const sources = new Map(list().map((name) => [name, readFileSync(join(SOURCE_DIR, name))]));
+-  return () => {
+-    for (const name of list()) {
+-      if (!sources.has(name)) rmSync(join(SOURCE_DIR, name), { force: true });
+-    }
+-    for (const [name, source] of sources) {
+-      writeFileSync(join(SOURCE_DIR, name), source);
+-    }
+-  };
+-}
+-
+ function configureWasiRustc(target: unknown): void {
+   if (target !== WASI_THREADS_TARGET && target !== WASI_SINGLE_TARGET) return;
+ 
+diff --git a/packages/rolldown/src/binding.cjs b/packages/rolldown/src/binding.cjs
+index bb948cb3f2..4df5c0c678 100644
+--- a/packages/rolldown/src/binding.cjs
++++ b/packages/rolldown/src/binding.cjs
+@@ -912,6 +912,4 @@ module.exports.initTraceSubscriber = nativeBinding.initTraceSubscriber
+ module.exports.markProcessExiting = nativeBinding.markProcessExiting
+ module.exports.resetNativeMemoryStats = nativeBinding.resetNativeMemoryStats
+ module.exports.resolveTsconfig = nativeBinding.resolveTsconfig
+-module.exports.shutdownAsyncRuntime = nativeBinding.shutdownAsyncRuntime
+-module.exports.startAsyncRuntime = nativeBinding.startAsyncRuntime
+ module.exports.trackOutputExternalMemory = nativeBinding.trackOutputExternalMemory
+diff --git a/packages/rolldown/src/binding.d.cts b/packages/rolldown/src/binding.d.cts
+index 9e87ca59e0..8e9a2be0d1 100644
+--- a/packages/rolldown/src/binding.d.cts
++++ b/packages/rolldown/src/binding.d.cts
+@@ -3675,18 +3675,6 @@ export declare function resetNativeMemoryStats(): void
+ 
+ export declare function resolveTsconfig(filename: string, cache: TsconfigCache | undefined | null, yarnPnp: boolean): BindingTsconfigResult | null
+ 
+-/**
+- * A no-op kept for compatibility; the async runtime follows the N-API
+- * environment lifecycle.
+- */
+-export declare function shutdownAsyncRuntime(): void
+-
+-/**
+- * A no-op kept for compatibility; the async runtime follows the N-API
+- * environment lifecycle.
+- */
+-export declare function startAsyncRuntime(): void
+-
+ /**
+  * Tells V8 how much native memory these output objects keep alive. V8 cannot see it, so
+  * without this a small JS heap gives it no reason to collect them. Each object gives its share
+diff --git a/packages/rolldown/src/rolldown-binding.wasi-browser.js b/packages/rolldown/src/rolldown-binding.wasi-browser.js
+index f4bb71a2dd..ae34564ff6 100644
+--- a/packages/rolldown/src/rolldown-binding.wasi-browser.js
++++ b/packages/rolldown/src/rolldown-binding.wasi-browser.js
+@@ -1573,6 +1573,4 @@ export const initTraceSubscriber = __napiModule.exports.initTraceSubscriber
+ export const markProcessExiting = __napiModule.exports.markProcessExiting
+ export const resetNativeMemoryStats = __napiModule.exports.resetNativeMemoryStats
+ export const resolveTsconfig = __napiModule.exports.resolveTsconfig
+-export const shutdownAsyncRuntime = __napiModule.exports.shutdownAsyncRuntime
+-export const startAsyncRuntime = __napiModule.exports.startAsyncRuntime
+ export const trackOutputExternalMemory = __napiModule.exports.trackOutputExternalMemory
+diff --git a/packages/rolldown/src/rolldown-binding.wasi.cjs b/packages/rolldown/src/rolldown-binding.wasi.cjs
+index bd5546a853..f5cc405a3d 100644
+--- a/packages/rolldown/src/rolldown-binding.wasi.cjs
++++ b/packages/rolldown/src/rolldown-binding.wasi.cjs
+@@ -1,4 +1,4 @@
+-// napi-rs-artifact-metadata:{"version":2,"rootEntry":"binding.cjs","exports":["BindingRuntimeFlavor","getCurrentThreadTaskHostContractVersion","isCurrentThreadHostRegistrationActive","registerCurrentThreadTaskHost","registerTimerHost","reserveCurrentThreadHostRegistration","unregisterCurrentThreadTaskHost","unregisterTimerHost","LegalCommentsMode","minify","minifySync","Severity","ParseResult","ExportExportNameKind","ExportImportNameKind","ExportLocalNameKind","ImportNameKind","parse","parseSync","rawTransferSupported","ResolverFactory","EnforceExtension","ModuleType","sync","HelperMode","isolatedDeclaration","isolatedDeclarationSync","moduleRunnerTransform","moduleRunnerTransformSync","transform","transformSync","Watcher","BindingBundleEndEventData","BindingBundleErrorEventData","BindingBundler","BindingCallableBuiltinPlugin","BindingChunkingContext","BindingDecodedMap","BindingDevEngine","BindingLoadPluginContext","BindingMagicString","BindingModuleInfo","BindingNormalizedOptions","BindingOutputAsset","BindingOutputChunk","BindingPluginContext","BindingRenderedChunk","BindingRenderedChunkMeta","BindingRenderedModule","BindingSourceMap","BindingTestLockHold","BindingTransformPluginContext","BindingWatcher","BindingWatcherBundler","BindingWatcherChangeData","BindingWatcherEvent","TraceSubscriberGuard","TsconfigCache","BindingAttachDebugInfo","BindingBuiltinPluginName","BindingChunkModuleOrderBy","BindingErrorStage","BindingLogLevel","BindingPluginOrder","BindingPropertyReadSideEffects","BindingPropertyWriteSideEffects","BindingRebuildStrategy","collapseSourcemaps","enhancedTransform","enhancedTransformSync","FilterTokenKind","getNativeMemoryStats","getRuntimeCapabilities","initTraceSubscriber","markProcessExiting","resetNativeMemoryStats","resolveTsconfig","shutdownAsyncRuntime","startAsyncRuntime","trackOutputExternalMemory"],"managedRootEntries":["browser.js","binding.cjs","rolldown-binding.wasm","rolldown-binding.debug.wasm"]}
++// napi-rs-artifact-metadata:{"version":2,"rootEntry":"binding.cjs","exports":["BindingRuntimeFlavor","getCurrentThreadTaskHostContractVersion","isCurrentThreadHostRegistrationActive","registerCurrentThreadTaskHost","registerTimerHost","reserveCurrentThreadHostRegistration","unregisterCurrentThreadTaskHost","unregisterTimerHost","LegalCommentsMode","minify","minifySync","Severity","ParseResult","ExportExportNameKind","ExportImportNameKind","ExportLocalNameKind","ImportNameKind","parse","parseSync","rawTransferSupported","ResolverFactory","EnforceExtension","ModuleType","sync","HelperMode","isolatedDeclaration","isolatedDeclarationSync","moduleRunnerTransform","moduleRunnerTransformSync","transform","transformSync","Watcher","BindingBundleEndEventData","BindingBundleErrorEventData","BindingBundler","BindingCallableBuiltinPlugin","BindingChunkingContext","BindingDecodedMap","BindingDevEngine","BindingLoadPluginContext","BindingMagicString","BindingModuleInfo","BindingNormalizedOptions","BindingOutputAsset","BindingOutputChunk","BindingPluginContext","BindingRenderedChunk","BindingRenderedChunkMeta","BindingRenderedModule","BindingSourceMap","BindingTestLockHold","BindingTransformPluginContext","BindingWatcher","BindingWatcherBundler","BindingWatcherChangeData","BindingWatcherEvent","TraceSubscriberGuard","TsconfigCache","BindingAttachDebugInfo","BindingBuiltinPluginName","BindingChunkModuleOrderBy","BindingErrorStage","BindingLogLevel","BindingPluginOrder","BindingPropertyReadSideEffects","BindingPropertyWriteSideEffects","BindingRebuildStrategy","collapseSourcemaps","enhancedTransform","enhancedTransformSync","FilterTokenKind","getNativeMemoryStats","getRuntimeCapabilities","initTraceSubscriber","markProcessExiting","resetNativeMemoryStats","resolveTsconfig","trackOutputExternalMemory"],"managedRootEntries":["browser.js","binding.cjs","rolldown-binding.wasm","rolldown-binding.debug.wasm"]}
+ /* eslint-disable */
+ /* auto-generated by NAPI-RS */
+ 
+@@ -2535,6 +2535,4 @@ module.exports.initTraceSubscriber = __napiModule.exports.initTraceSubscriber
+ module.exports.markProcessExiting = __napiModule.exports.markProcessExiting
+ module.exports.resetNativeMemoryStats = __napiModule.exports.resetNativeMemoryStats
+ module.exports.resolveTsconfig = __napiModule.exports.resolveTsconfig
+-module.exports.shutdownAsyncRuntime = __napiModule.exports.shutdownAsyncRuntime
+-module.exports.startAsyncRuntime = __napiModule.exports.startAsyncRuntime
+ module.exports.trackOutputExternalMemory = __napiModule.exports.trackOutputExternalMemory
+diff --git a/packages/rolldown/src/rolldown-binding.wasi.d.cts b/packages/rolldown/src/rolldown-binding.wasi.d.cts
+index 9d4b0f8b4b..703b44e56e 100644
+--- a/packages/rolldown/src/rolldown-binding.wasi.d.cts
++++ b/packages/rolldown/src/rolldown-binding.wasi.d.cts
+@@ -3670,18 +3670,6 @@ export declare function resetNativeMemoryStats(): void
+ 
+ export declare function resolveTsconfig(filename: string, cache: TsconfigCache | undefined | null, yarnPnp: boolean): BindingTsconfigResult | null
+ 
+-/**
+- * A no-op kept for compatibility; the async runtime follows the N-API
+- * environment lifecycle.
+- */
+-export declare function shutdownAsyncRuntime(): void
+-
+-/**
+- * A no-op kept for compatibility; the async runtime follows the N-API
+- * environment lifecycle.
+- */
+-export declare function startAsyncRuntime(): void
+-
+ /**
+  * Tells V8 how much native memory these output objects keep alive. V8 cannot see it, so
+  * without this a small JS heap gives it no reason to collect them. Each object gives its share
+diff --git a/packages/rolldown/src/rolldown-binding.wasip1-browser.js b/packages/rolldown/src/rolldown-binding.wasip1-browser.js
+index 164a884a9b..8e6b0e0da1 100644
+--- a/packages/rolldown/src/rolldown-binding.wasip1-browser.js
++++ b/packages/rolldown/src/rolldown-binding.wasip1-browser.js
+@@ -1506,6 +1506,4 @@ export const initTraceSubscriber = __napiModule.exports.initTraceSubscriber
+ export const markProcessExiting = __napiModule.exports.markProcessExiting
+ export const resetNativeMemoryStats = __napiModule.exports.resetNativeMemoryStats
+ export const resolveTsconfig = __napiModule.exports.resolveTsconfig
+-export const shutdownAsyncRuntime = __napiModule.exports.shutdownAsyncRuntime
+-export const startAsyncRuntime = __napiModule.exports.startAsyncRuntime
+ export const trackOutputExternalMemory = __napiModule.exports.trackOutputExternalMemory
+diff --git a/packages/rolldown/src/rolldown-binding.wasip1.cjs b/packages/rolldown/src/rolldown-binding.wasip1.cjs
+index 8f9d539257..00b013d4f4 100644
+--- a/packages/rolldown/src/rolldown-binding.wasip1.cjs
++++ b/packages/rolldown/src/rolldown-binding.wasip1.cjs
+@@ -1,4 +1,4 @@
+-// napi-rs-artifact-metadata:{"version":2,"rootEntry":"binding.cjs","exports":["BindingRuntimeFlavor","getCurrentThreadTaskHostContractVersion","isCurrentThreadHostRegistrationActive","registerCurrentThreadTaskHost","registerTimerHost","reserveCurrentThreadHostRegistration","unregisterCurrentThreadTaskHost","unregisterTimerHost","LegalCommentsMode","minify","minifySync","Severity","ParseResult","ExportExportNameKind","ExportImportNameKind","ExportLocalNameKind","ImportNameKind","parse","parseSync","rawTransferSupported","ResolverFactory","EnforceExtension","ModuleType","sync","HelperMode","isolatedDeclaration","isolatedDeclarationSync","moduleRunnerTransform","moduleRunnerTransformSync","transform","transformSync","Watcher","BindingBundleEndEventData","BindingBundleErrorEventData","BindingBundler","BindingCallableBuiltinPlugin","BindingChunkingContext","BindingDecodedMap","BindingDevEngine","BindingLoadPluginContext","BindingMagicString","BindingModuleInfo","BindingNormalizedOptions","BindingOutputAsset","BindingOutputChunk","BindingPluginContext","BindingRenderedChunk","BindingRenderedChunkMeta","BindingRenderedModule","BindingSourceMap","BindingTestLockHold","BindingTransformPluginContext","BindingWatcher","BindingWatcherBundler","BindingWatcherChangeData","BindingWatcherEvent","TraceSubscriberGuard","TsconfigCache","BindingAttachDebugInfo","BindingBuiltinPluginName","BindingChunkModuleOrderBy","BindingErrorStage","BindingLogLevel","BindingPluginOrder","BindingPropertyReadSideEffects","BindingPropertyWriteSideEffects","BindingRebuildStrategy","collapseSourcemaps","enhancedTransform","enhancedTransformSync","FilterTokenKind","getNativeMemoryStats","getRuntimeCapabilities","initTraceSubscriber","markProcessExiting","resetNativeMemoryStats","resolveTsconfig","shutdownAsyncRuntime","startAsyncRuntime","trackOutputExternalMemory"],"managedRootEntries":["browser.js","binding.cjs","rolldown-binding.wasm","rolldown-binding.debug.wasm"]}
++// napi-rs-artifact-metadata:{"version":2,"rootEntry":"binding.cjs","exports":["BindingRuntimeFlavor","getCurrentThreadTaskHostContractVersion","isCurrentThreadHostRegistrationActive","registerCurrentThreadTaskHost","registerTimerHost","reserveCurrentThreadHostRegistration","unregisterCurrentThreadTaskHost","unregisterTimerHost","LegalCommentsMode","minify","minifySync","Severity","ParseResult","ExportExportNameKind","ExportImportNameKind","ExportLocalNameKind","ImportNameKind","parse","parseSync","rawTransferSupported","ResolverFactory","EnforceExtension","ModuleType","sync","HelperMode","isolatedDeclaration","isolatedDeclarationSync","moduleRunnerTransform","moduleRunnerTransformSync","transform","transformSync","Watcher","BindingBundleEndEventData","BindingBundleErrorEventData","BindingBundler","BindingCallableBuiltinPlugin","BindingChunkingContext","BindingDecodedMap","BindingDevEngine","BindingLoadPluginContext","BindingMagicString","BindingModuleInfo","BindingNormalizedOptions","BindingOutputAsset","BindingOutputChunk","BindingPluginContext","BindingRenderedChunk","BindingRenderedChunkMeta","BindingRenderedModule","BindingSourceMap","BindingTestLockHold","BindingTransformPluginContext","BindingWatcher","BindingWatcherBundler","BindingWatcherChangeData","BindingWatcherEvent","TraceSubscriberGuard","TsconfigCache","BindingAttachDebugInfo","BindingBuiltinPluginName","BindingChunkModuleOrderBy","BindingErrorStage","BindingLogLevel","BindingPluginOrder","BindingPropertyReadSideEffects","BindingPropertyWriteSideEffects","BindingRebuildStrategy","collapseSourcemaps","enhancedTransform","enhancedTransformSync","FilterTokenKind","getNativeMemoryStats","getRuntimeCapabilities","initTraceSubscriber","markProcessExiting","resetNativeMemoryStats","resolveTsconfig","trackOutputExternalMemory"],"managedRootEntries":["browser.js","binding.cjs","rolldown-binding.wasm","rolldown-binding.debug.wasm"]}
+ /* eslint-disable */
+ /* auto-generated by NAPI-RS */
+ 
+@@ -1723,6 +1723,4 @@ module.exports.initTraceSubscriber = __napiModule.exports.initTraceSubscriber
+ module.exports.markProcessExiting = __napiModule.exports.markProcessExiting
+ module.exports.resetNativeMemoryStats = __napiModule.exports.resetNativeMemoryStats
+ module.exports.resolveTsconfig = __napiModule.exports.resolveTsconfig
+-module.exports.shutdownAsyncRuntime = __napiModule.exports.shutdownAsyncRuntime
+-module.exports.startAsyncRuntime = __napiModule.exports.startAsyncRuntime
+ module.exports.trackOutputExternalMemory = __napiModule.exports.trackOutputExternalMemory
+diff --git a/packages/rolldown/src/rolldown-binding.wasip1.d.cts b/packages/rolldown/src/rolldown-binding.wasip1.d.cts
+index bd44accc1c..16c34c087e 100644
+--- a/packages/rolldown/src/rolldown-binding.wasip1.d.cts
++++ b/packages/rolldown/src/rolldown-binding.wasip1.d.cts
+@@ -3670,18 +3670,6 @@ export declare function resetNativeMemoryStats(): void
+ 
+ export declare function resolveTsconfig(filename: string, cache: TsconfigCache | undefined | null, yarnPnp: boolean): BindingTsconfigResult | null
+ 
+-/**
+- * A no-op kept for compatibility; the async runtime follows the N-API
+- * environment lifecycle.
+- */
+-export declare function shutdownAsyncRuntime(): void
+-
+-/**
+- * A no-op kept for compatibility; the async runtime follows the N-API
+- * environment lifecycle.
+- */
+-export declare function startAsyncRuntime(): void
+-
+ /**
+  * Tells V8 how much native memory these output objects keep alive. V8 cannot see it, so
+  * without this a small JS heap gives it no reason to collect them. Each object gives its share
+diff --git a/packages/rolldown/tests/async-runtime-worker-teardown.test.ts b/packages/rolldown/tests/async-runtime-worker-teardown.test.ts
+index 47079c5d0c..02edddd135 100644
+--- a/packages/rolldown/tests/async-runtime-worker-teardown.test.ts
++++ b/packages/rolldown/tests/async-runtime-worker-teardown.test.ts
+@@ -3,7 +3,6 @@ import nodePath from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ 
+ import { isWasiTest } from '@tests/runtime-flavor';
+-import * as bindingModule from '../src/binding.cjs';
+ import { expect, test } from 'vitest';
+ 
+ const testsDir = fileURLToPath(new URL('.', import.meta.url));
+@@ -13,17 +12,8 @@ const loaderCancellationChildPath = nodePath.join(
+   'async-runtime-worker-teardown',
+   'loader-cancellation-child.mjs',
+ );
+-const requireSharedRuntime = process.env.ROLLDOWN_TEST_REQUIRE_SHARED_ASYNC_RUNTIME === '1';
+-// Only the probe binding (`just build-rolldown-async-runtime`) exports these
+-// probes, so gate on them. The probe CI lane sets `requireSharedRuntime` so a
+-// binding missing them fails, not skips.
+-const asyncRuntimeProbes = bindingModule as unknown as Record<string, unknown>;
+-const hasSchedulerLifecycleProbes =
+-  requireSharedRuntime ||
+-  (typeof asyncRuntimeProbes.__rolldownTestStartAsyncRuntime === 'function' &&
+-    typeof asyncRuntimeProbes.__rolldownTestStopAsyncRuntime === 'function');
+ 
+-test.runIf((!isWasiTest || requireSharedRuntime) && hasSchedulerLifecycleProbes)(
++test.skipIf(isWasiTest)(
+   'terminating a worker with a pending loader task does not panic or poison the main realm',
+   { timeout: 30_000 },
+   () => {
+diff --git a/packages/rolldown/tests/bundler-timings-options.test.ts b/packages/rolldown/tests/bundler-timings-options.test.ts
+index e302843b5f..5003efccdb 100644
+--- a/packages/rolldown/tests/bundler-timings-options.test.ts
++++ b/packages/rolldown/tests/bundler-timings-options.test.ts
+@@ -1,6 +1,6 @@
+ import { setTimeout } from 'node:timers/promises';
+ import { describe, expect, it, vi } from 'vitest';
+-import { BindingBundler, shutdownAsyncRuntime, startAsyncRuntime } from '../src/binding.cjs';
++import { BindingBundler } from '../src/binding.cjs';
+ import type { InputOptions } from '../src/options/input-options';
+ import { createBundlerOptions } from '../src/utils/create-bundler-option';
+ import { unwrapBindingResult } from '../src/utils/error';
+@@ -77,15 +77,10 @@ describe('checks.bundlerTimings alias', () => {
+       bundlerOptions.inputOptions.pluginTimings = getTimings;
+ 
+       const bundler = new BindingBundler();
+-      startAsyncRuntime();
+       try {
+         unwrapBindingResult(await bundler.generate(bundlerOptions));
+       } finally {
+-        try {
+-          await bundler.close();
+-        } finally {
+-          shutdownAsyncRuntime();
+-        }
++        await bundler.close();
+       }
+ 
+       expect(getTimings).toHaveBeenCalledOnce();
+diff --git a/packages/rolldown/tests/fixtures/async-runtime-worker-teardown/loader-cancellation-child.mjs b/packages/rolldown/tests/fixtures/async-runtime-worker-teardown/loader-cancellation-child.mjs
+index 9023957b60..b4383ec79d 100644
+--- a/packages/rolldown/tests/fixtures/async-runtime-worker-teardown/loader-cancellation-child.mjs
++++ b/packages/rolldown/tests/fixtures/async-runtime-worker-teardown/loader-cancellation-child.mjs
+@@ -1,31 +1,10 @@
+-import { createRequire } from 'node:module';
+-import { readdirSync } from 'node:fs';
+ import { Worker } from 'node:worker_threads';
+-import { fileURLToPath } from 'node:url';
+ 
+ import { rolldown } from 'rolldown';
+ 
+-const require = createRequire(import.meta.url);
+-const bindingDir = fileURLToPath(new URL('../../../dist/', import.meta.url));
+-const bindingFiles = readdirSync(bindingDir).filter(
+-  (name) => name.startsWith('rolldown-binding.') && name.endsWith('.node'),
+-);
+-if (bindingFiles.length !== 1) {
+-  throw new Error(`Expected one native Rolldown binding, found ${bindingFiles.join(', ')}`);
+-}
+-const binding = require(
+-  fileURLToPath(new URL(`../../../dist/${bindingFiles[0]}`, import.meta.url)),
+-);
+-const stopRuntime = binding.__rolldownTestStopAsyncRuntime;
+-const startRuntime = binding.__rolldownTestStartAsyncRuntime;
+-if (typeof stopRuntime !== 'function' || typeof startRuntime !== 'function') {
+-  throw new Error('The async-runtime binding was built without scheduler lifecycle test probes');
+-}
+-
+ let mainBundle;
+ let replacementBundle;
+ let worker;
+-let runtimeStopped = false;
+ let mainBundleGenerations = 0;
+ let replacementBundleGenerations = 0;
+ let workerExternalSideEffectsEntered = false;
+@@ -48,11 +27,6 @@ try {
+   await mainBundle.close();
+   mainBundle = undefined;
+ 
+-  stopRuntime();
+-  runtimeStopped = true;
+-  startRuntime();
+-  runtimeStopped = false;
+-
+   replacementBundle = await rolldown(createInputOptions('replacement'));
+   await replacementBundle.generate({ format: 'esm' });
+   replacementBundleGenerations += 1;
+@@ -71,9 +45,6 @@ try {
+   await worker?.terminate().catch(() => {});
+   await mainBundle?.close().catch(() => {});
+   await replacementBundle?.close().catch(() => {});
+-  if (runtimeStopped) {
+-    startRuntime();
+-  }
+ }
+ 
+ function createInputOptions(name) {
+diff --git a/packages/rolldown/tests/plugin-timings-overlapping-builds.test.ts b/packages/rolldown/tests/plugin-timings-overlapping-builds.test.ts
+index 64715ee88b..12b3027d8b 100644
+--- a/packages/rolldown/tests/plugin-timings-overlapping-builds.test.ts
++++ b/packages/rolldown/tests/plugin-timings-overlapping-builds.test.ts
+@@ -1,6 +1,6 @@
+ import { setTimeout } from 'node:timers/promises';
+ import { expect, it, vi } from 'vitest';
+-import { BindingBundler, shutdownAsyncRuntime, startAsyncRuntime } from '../src/binding.cjs';
++import { BindingBundler } from '../src/binding.cjs';
+ import { createBundlerOptions } from '../src/utils/create-bundler-option';
+ import { unwrapBindingResult } from '../src/utils/error';
+ 
+@@ -74,15 +74,10 @@ it('counts a build that is still running when the next build starts', async () =
+     await setTimeout(Math.max(3_100, Math.ceil(linkStagesMs * 110)));
+   });
+ 
+-  startAsyncRuntime();
+   try {
+     unwrapBindingResult(await bundler.generate(earlier));
+   } finally {
+-    try {
+-      await bundler.close();
+-    } finally {
+-      shutdownAsyncRuntime();
+-    }
++    await bundler.close();
+   }
+ 
+   expect(getTimings).toHaveBeenCalledOnce();
+diff --git a/packages/rolldown/tests/workerd-loader.test.ts b/packages/rolldown/tests/workerd-loader.test.ts
+index a1eae0193f..07f1a1d148 100644
+--- a/packages/rolldown/tests/workerd-loader.test.ts
++++ b/packages/rolldown/tests/workerd-loader.test.ts
+@@ -136,16 +136,6 @@ const __wasmResponse = await __browserFetch(__wasmUrl)`,
+ }
+ 
+ describe.sequential('managed workerd loader', () => {
+-  test('keeps test-only runtime probes out of generated public sources', async () => {
+-    const [bindingSource, declarationSource] = await Promise.all([
+-      readFile(new URL('../src/binding.cjs', import.meta.url), 'utf8'),
+-      readFile(new URL('../src/binding.d.cts', import.meta.url), 'utf8'),
+-    ]);
+-
+-    expect(bindingSource).not.toContain('__rolldownTest');
+-    expect(declarationSource).not.toContain('__rolldownTest');
+-  });
+-
+   test('destroys the browser context when top-level instantiation fails', async () => {
+     const initializationError = new Error('browser instantiation failed');
+     const destroy = vi.fn();

@@ -133,6 +133,26 @@ jobs:
           mkdir -p logs
           if vp run --filter rolldown-tests test:watcher 2>&1 | tee logs/test-watcher.log; then status=pass; else status=FAIL; fi
           echo "test:watcher: $status, $(sed -E 's/\x1b\[[0-9;]*m//g' logs/test-watcher.log | grep -a -E '^ +(Test Files|Tests) ' | sed -E 's/ +/ /g' | paste -sd ';' -)" >> logs/summary.txt
+      # r112: the binding's unit tests, as rolldown's `just test-rust` now runs them.
+      - name: cargo test -p rolldown_binding --lib
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p logs
+          if cargo test -p rolldown_binding --lib 2>&1 | tee logs/binding.log; then status=pass; else status=FAIL; fi
+          echo "binding lib tests: $status, $(grep -a -E '^test result:' logs/binding.log | sed -E 's/^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed.*/\2 passed, \3 failed/' | paste -sd '+' -)" >> logs/summary.txt
+      - name: just check-no-tokio
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        run: |
+          mkdir -p logs
+          if just check-no-tokio 2>&1 | tee logs/no-tokio.log; then status=pass; else status=FAIL; fi
+          echo "check-no-tokio: $status" >> logs/summary.txt
+      - name: worker teardown test result
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          echo "teardown test lines: $(sed -E 's/\x1b\[[0-9;]*m//g' logs/test-main.log | grep -a 'async-runtime-worker-teardown.test.ts' | sed -E 's/ +/ /g' | paste -sd ';' -)" >> logs/summary.txt
       - name: Summary
         if: always()
         shell: bash
