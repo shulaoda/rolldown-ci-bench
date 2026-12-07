@@ -30,7 +30,7 @@ const hookUrl = pathToFileURL(path.resolve('harness', 'hook.mjs')).href;
 const rtime = path.resolve('harness', 'rtime.py');
 const python = isWin ? 'python' : 'python3';
 const started = Date.now();
-const caseCommand = (name, pkgDir, hook) => extraCaseCommand(name, hook) ?? baseCaseCommand(name, pkgDir, hook);
+const caseCommand = (name, pkgDir, hook) => extraCaseCommand(name, hook, pkgDir) ?? baseCaseCommand(name, pkgDir, hook);
 fs.mkdirSync(logDir, { recursive: true });
 
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
@@ -202,7 +202,7 @@ function runOnce(name, variant, round, kind) {
   const start = Math.round((Date.now() - started) / 100) / 10; // seconds since the bench started
   const child = spawnSync(python, [rtime, usageFile, process.execPath, ...cmd.args], {
     cwd: benchDir,
-    env: { ...process.env, BENCH: cmd.bench, PKG: pkgDir, ...variant.env, ...limitEnv(variant) },
+    env: { ...process.env, BENCH: cmd.bench, PKG: pkgDir, ...cmd.env, ...variant.env, ...limitEnv(variant) },
     stdio: ['ignore', fd, fd],
   });
   fs.closeSync(fd);
@@ -285,7 +285,8 @@ for (let round = 1; round <= plan.rounds; round++) {
 // threads of the build process every 5 ms. A reader pool that knows ROLLDOWN_TEST_IO_STATS also logs
 // its reader starts, growth and exits.
 // r106: every case is probed, and a runtime that knows NAPI_RUNTIME_SPIN_STATS prints its idle spin counts.
-const PROBE_CASES = plan.cases;
+// r107: no probe (the builds have no spin stats; it only adds time).
+const PROBE_CASES = [];
 const probeEnv = { RTIME_THREADS: '1', ROLLDOWN_TEST_IO_STATS: '1', NAPI_RUNTIME_SPIN_STATS: '1' };
 result.threads = {};
 const probeLines = ['', '### Threads seen during the build (probe runs, not timed)', '', '| case | variant | threads max | rolldown-io max | reader starts | grow events | reader exits |', '|---|---|---|---|---|---|---|'];
