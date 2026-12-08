@@ -1,0 +1,755 @@
+diff --git a/.github/workflows/reusable-wasi.yml b/.github/workflows/reusable-wasi.yml
+index 4a8eb1a5c3..451f14b6db 100644
+--- a/.github/workflows/reusable-wasi.yml
++++ b/.github/workflows/reusable-wasi.yml
+@@ -100,41 +100,11 @@ jobs:
+ 
+       # Each case sets its own runtime flavor, so this one step covers both flavors.
+       # Not retried: without napi's heap-sync workaround one run fails nearly every time.
++      # The heap-sync variants run in `release-threaded`, on the release artifact.
+       # See internal-docs/async-runtime/implementation.md, "Threaded WASI heap sync".
+       - name: Threaded WASI memory stress
+         run: timeout 600 vp run --filter rolldown-tests test:wasi-threaded-stress
+ 
+-      # The heap-sync allocator lock on hosts without V8's wasm trap handler,
+-      # where plain loads and stores are bounds-checked against a thread's stale memory
+-      # size too. `--wasm-enforce-bounds-checks` stands in for such hosts, and
+-      # `--disable-wasm-trap-handler` turns the handler off. Not retried: one failure
+-      # is a regression.
+-      - name: Threaded WASI heap sync without trap handler (bounds checks, 20 runs)
+-        run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:bounds-checks
+-
+-      - name: Threaded WASI heap sync without trap handler (handler off, 10 runs)
+-        run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:no-trap-handler
+-
+-      # The loader's shared memory starts at the module's minimum here, so the heap grows
+-      # while four workers allocate (each run asserts that it did), under bounds checks:
+-      # plain builds, then builds with an async JS plugin (blocks cross between the
+-      # workers and the JS thread).
+-      - name: Threaded WASI heap sync with forced growth (20 runs)
+-        run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:forced-growth
+-
+-      - name: Threaded WASI heap sync with forced growth and JS plugin handoff (20 runs)
+-        run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:handoff
+-
+-      # Holds 1.5 GiB inside wasm, then builds: the allocator uses the loader's initial
+-      # memory before it grows, so the heap stays below 2^31 (Node's `node:wasi` rejects
+-      # pointers above it).
+-      - name: Threaded WASI heap ceiling
+-        run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:heap-ceiling
+-
+-      # With the default loader, 16 builds never grow the memory.
+-      - name: Threaded WASI heap grows only past the initial memory
+-        run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:no-growth
+-
+       # Forces a pool worker's wasm thread to die (MultiThread w4, 16 concurrent
+       # builds) and checks the loader's crash latch: an unhandled crash exits
+       # non-zero, and the public disposer rejects instead of hanging. Not retried: a
+@@ -199,7 +169,8 @@ jobs:
+   # The `run` job tests the debug-profile threaded wasm, but the heap-sync workaround
+   # is sensitive to the build profile. This job builds the threaded wasm the
+   # way reusable-release-build.yml does (`release-wasi` profile, `TARGET_CC=clang`)
+-  # and runs the allocator checks against it.
++  # and runs the heap-sync variants against it, only here. The loader checks (crash
++  # latch, pool preload) run once, in `run`: the loader is the same JS in both.
+   # See internal-docs/async-runtime/implementation.md, "Threaded WASI heap sync".
+   release-threaded:
+     name: WASI (threaded, release artifact)
+@@ -247,26 +218,33 @@ jobs:
+       - name: Node Test (threaded WASI, MultiThread default)
+         run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded
+ 
++      # The heap-sync allocator lock on hosts without V8's wasm trap handler,
++      # where plain loads and stores are bounds-checked against a thread's stale memory
++      # size too. `--wasm-enforce-bounds-checks` stands in for such hosts, and
++      # `--disable-wasm-trap-handler` turns the handler off. Not retried: one failure
++      # is a regression.
+       - name: Threaded WASI heap sync without trap handler (bounds checks, 20 runs)
+         run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:bounds-checks
+ 
+       - name: Threaded WASI heap sync without trap handler (handler off, 10 runs)
+         run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:no-trap-handler
+ 
++      # The loader's shared memory starts at the module's minimum here, so the heap grows
++      # while four workers allocate (each run asserts that it did), under bounds checks:
++      # plain builds, then builds with an async JS plugin (blocks cross between the
++      # workers and the JS thread).
+       - name: Threaded WASI heap sync with forced growth (20 runs)
+         run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:forced-growth
+ 
+       - name: Threaded WASI heap sync with forced growth and JS plugin handoff (20 runs)
+         run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:handoff
+ 
++      # Holds 1.5 GiB inside wasm, then builds: the allocator uses the loader's initial
++      # memory before it grows, so the heap stays below 2^31 (Node's `node:wasi` rejects
++      # pointers above it).
+       - name: Threaded WASI heap ceiling
+         run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:heap-ceiling
+ 
++      # With the default loader, 16 builds never grow the memory.
+       - name: Threaded WASI heap grows only past the initial memory
+         run: timeout 300 vp run --filter rolldown-tests test:wasi-threaded-stress:no-growth
+-
+-      - name: Threaded WASI worker crash latch
+-        run: timeout 300 vp run --filter rolldown-tests test:wasi-worker-crash
+-
+-      - name: Threaded WASI pool worker preload
+-        run: timeout 300 vp run --filter rolldown-tests test:wasi-pool-preload
+diff --git a/.gitignore b/.gitignore
+index 96c6ddbe73..8322c0c8f6 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -66,7 +66,7 @@ build/Release
+ .napi-rs-filesystem-reconciliation.*
+ .napi-rs-filesystem-transaction.*
+ .src.napi-stage-*
+-.build-binding-set-aside-*
++.wasip1.napi-stage-*
+ 
+ # Dependency directories
+ node_modules/
+diff --git a/internal-docs/async-runtime/implementation.md b/internal-docs/async-runtime/implementation.md
+index eef6e41cdd..2f05802eb0 100644
+--- a/internal-docs/async-runtime/implementation.md
++++ b/internal-docs/async-runtime/implementation.md
+@@ -330,6 +330,7 @@ Why two: design.md, "Why two WASI artifacts".
+ 
+ | Artifact                  | threaded (`wasm32-wasip1-threads`)                  | single-thread (`wasm32-wasip1`)          |
+ | ------------------------- | --------------------------------------------------- | ---------------------------------------- |
++| directory                 | `packages/rolldown/src`                             | `packages/rolldown/src/wasip1`           |
+ | wasm                      | `rolldown-binding.wasm32-wasi.wasm`                 | `rolldown-binding.wasm32-wasip1.wasm`    |
+ | node loader               | `rolldown-binding.wasi.cjs`                         | `rolldown-binding.wasip1.cjs`            |
+ | browser loader            | `rolldown-binding.wasi-browser.js`                  | `rolldown-binding.wasip1-browser.js`     |
+@@ -341,7 +342,7 @@ The short suffix `-wasm32-wasi` is the **threaded** package.
+ 
+ - `build-binding.ts` runs `napi build` (the cli commits its outputs
+   atomically) and deletes the `.node` / `.wasm` artifacts on failure.
+-  It also sets files aside so the threadless flavor stays out of the root package
++  The threadless flavor builds into its own directory
+   ([workerd-managed-instance](../workerd-managed-instance/implementation.md),
+   "Package build").
+ - `scripts/wasi/stage-wasi-packages.mjs` installs the bundled loaders into the
+@@ -366,12 +367,13 @@ The generated loader hard-codes the version it expects from each
+ A WASI build writes only its own flavor's loaders and `.d.cts`. A native build
+ re-renders the threaded loaders from the `// napi-rs-artifact-metadata:` header
+ of the **committed** loader, writes the `.d.cts` back unchanged and points
+-`browser.js` at the threaded package. Neither the native nor the threaded build
+-touches the threadless files, and the threadless build leaves `binding.cjs`,
+-`binding.d.cts` and `browser.js` alone. So after a merge that takes another
+-branch's WASI loader, that loader keeps the other branch's exports until that
+-flavor's WASI build runs again. After a binding-surface change, a cli bump or
+-such a merge, run each WASI build, in any order, then native:
++`browser.js` at the threaded package. The threadless build writes only into
++`src/wasip1`, so neither the native nor the threaded build touches its files,
++and it leaves `src/binding.cjs`, `src/binding.d.cts` and `src/browser.js`
++alone. So after a merge that takes another branch's WASI loader, that loader
++keeps the other branch's exports until that flavor's WASI build runs again.
++After a binding-surface change, a cli bump or such a merge, run each WASI
++build, in any order, then native:
+ 
+ ```text
+ just build-rolldown-wasi         # threaded loaders + .d.cts
+@@ -454,7 +456,7 @@ Why: napi-rs
+ | stress harness          | `packages/rolldown/tests/wasi/threaded-memory-stress.mjs` (options in its header), scripts in `packages/rolldown/tests/package.json` |
+ | wasm section reader     | `packages/rolldown/tests/wasi/wasm-sections.mjs` (the `malloc` / `free` forward check, the memory import minimum)                    |
+ | worker-crash latch test | `packages/rolldown/tests/wasi/worker-crash-latch.mjs` (+ `crash-injector-{preload,worker}.mjs`)                                      |
+-| CI                      | `.github/workflows/reusable-wasi.yml`: the stress steps of the `run` job and the `release-threaded` job                              |
++| CI                      | `.github/workflows/reusable-wasi.yml`: the default cases in the `run` job, the variants in the `release-threaded` job                |
+ 
+ - **One napi-sys in the graph.** The shared size (`MAX_SEEN_PAGES`) is a static in
+   napi-sys. With two copies (rolldown's napi and an `oxc_*_napi` crate on different
+@@ -468,8 +470,10 @@ Why: napi-rs
+ 
+ - **A release-profile lane.** The code is profile-sensitive (LLVM in `release-wasi`
+   once removed allocator code the debug build kept), so `release-threaded` builds
+-  the wasm the way the release workflow does and runs the heap-sync checks against
+-  that artifact.
++  the wasm the way the release workflow does and runs the heap-sync variants (V8
++  flags, forced growth, heap ceiling, no growth) against that artifact, and only
++  there. The debug `run` job runs the default cases. The crash latch and pool
++  preload checks run only in `run`: the loader JS is the same in both profiles.
+ 
+ **Exposure.** Without V8's wasm trap handler, plain loads and stores are
+ bounds-checked against a thread's stale size too. Of the official Node builds
+diff --git a/internal-docs/workerd-managed-instance/implementation.md b/internal-docs/workerd-managed-instance/implementation.md
+index 8478749118..f22f81151d 100644
+--- a/internal-docs/workerd-managed-instance/implementation.md
++++ b/internal-docs/workerd-managed-instance/implementation.md
+@@ -10,7 +10,8 @@ unshared memory. Why it is its own package: [design.md](./design.md).
+         │  each call: runOperation(rolldown build / transformSync / minifySync)
+   src/workerd-managed-instance.ts          instance handle: operations, broken state, dispose gate
+         │
+-  rolldown-binding.wasip1-deferred.js      cli loader: module check, fresh claimed Memory,
++  src/wasip1/rolldown-binding.wasip1-deferred.js
++        │                                  cli loader: module check, fresh claimed Memory,
+         │                                  per-instance hosts, settlement barrier, dispose()
+         │  imports @napi-rs/wasm-runtime; the bundles resolve it to src/workerd-wasm-runtime.js
+   src/workerd-wasm-trap-guard.ts           guards every call into the instance's wasm
+@@ -23,7 +24,7 @@ unshared memory. Why it is its own package: [design.md](./design.md).
+   (emnapi, wasm runtime, `buffer` polyfill) and aliases `src/binding.cjs` to
+   `src/binding-workerd-proxy.ts`, which forwards each use to the entered
+   instance: one `lazyExport` per name in the `napi-rs-artifact-metadata`
+-  header of the plain threadless loader `src/rolldown-binding.wasip1.cjs` (a
++  header of the plain threadless loader `src/wasip1/rolldown-binding.wasip1.cjs` (a
+   missing header fails the build), minus the seven host exports and
+   `getRuntimeCapabilities` (static while no instance is active).
+ - Consumers import the wasm under a `CompiledWasm` rule (`docs/guide/wasi.md`).
+@@ -32,20 +33,21 @@ unshared memory. Why it is its own package: [design.md](./design.md).
+ 
+ - `build.ts` `TARGET=workerd` (`workerd-pkg`) runs only
+   `bundleManagedWorkerdLoaders()` (`workerd.mjs`, `workerd.browser.mjs`,
+-  `workerd.d.mts`) and copies `rolldown-binding.wasm32-wasip1.wasm` and
+-  `workerd-wasm.d.ts` from `packages/rolldown/src` into `packages/workerd/dist`.
++  `workerd.d.mts`) and copies `src/wasip1/rolldown-binding.wasm32-wasip1.wasm`
++  and `src/workerd-wasm.d.ts` into `packages/workerd/dist`.
+   The package has no runtime dependencies.
+ - Scripts: `build-workerd-pkg:debug|release` in `packages/rolldown` (threadless
+   binding, then `build-node`); `build`, `build:release` and `build-node` (glue
+   only) in `packages/workerd`; `just build-workerd`, `just build-workerd-release`.
+ - `napi.targets` in `packages/rolldown/package.json` lists only
+   `wasm32-wasip1-threads`, so pre-publish adds no threadless binding package and
+-  no root facade. `build-binding.ts` still builds `--target wasm32-wasip1`.
+-  napi deletes an unlisted flavor's files on every other build and adds the
+-  flavor to the root loader when it builds it, so `build-binding.ts` sets files
+-  aside around the napi build: the threadless build keeps `binding.cjs`,
+-  `binding.d.cts` and `browser.js`; every other build keeps
+-  `rolldown-binding.wasip1*` and `rolldown-binding.wasm32-wasip1.*`.
++  no root facade. `build-binding.ts` still builds `--target wasm32-wasip1`,
++  into its own output directory `packages/rolldown/src/wasip1`. napi deletes an
++  unlisted flavor's files from the directory it builds into, and a WASI build
++  points the root loaders (`binding.cjs`, `binding.d.cts`, `browser.js`) at its
++  flavor, so the threadless build cannot share `src` with the other builds.
++  napi also writes those root loaders into `src/wasip1`; they are gitignored and
++  nothing loads them.
+ 
+ ## Invariants
+ 
+diff --git a/justfile b/justfile
+index a5e4d20db1..3a5dca22b5 100644
+--- a/justfile
++++ b/justfile
+@@ -258,7 +258,8 @@ build-rolldown-wasi:
+ 
+ # Build `rolldown` with the non-threaded `.wasm` binding
+ # (`rolldown-binding.wasm32-wasip1.wasm` + `rolldown-binding.wasip1.*`
+-# loaders; the dist is wired to the single-thread flavor).
++# loaders in `packages/rolldown/src/wasip1`; the dist is wired to the
++# single-thread flavor).
+ [env('TARGET', 'rolldown-wasi-single')]
+ build-rolldown-wasi-single:
+   vp run --filter rolldown build-binding:wasi-single
+diff --git a/knip.jsonc b/knip.jsonc
+index 08b645b3a8..1fdda1668a 100644
+--- a/knip.jsonc
++++ b/knip.jsonc
+@@ -38,8 +38,8 @@
+         "src/cli/index.ts",
+         "src/log/locate-character/index.d.ts",
+         "src/rolldown-binding.wasi-browser.js",
+-        "src/rolldown-binding.wasip1-browser.js",
+-        "src/rolldown-binding.wasip1-deferred.js",
++        "src/wasip1/rolldown-binding.wasip1-browser.js",
++        "src/wasip1/rolldown-binding.wasip1-deferred.js",
+         "src/workerd.ts",
+         "src/workerd-wasm-runtime.js", // build.ts resolves the deferred loader's wasm runtime import to it
+         "src/{wasi,webcontainer}-*.*",
+@@ -48,7 +48,7 @@
+       "ignore": [
+         "src/binding.cjs",
+         "src/rolldown-binding.wasi.cjs",
+-        "src/rolldown-binding.wasip1.cjs",
++        "src/wasip1/rolldown-binding.wasip1.cjs",
+         "src/browser.js",
+       ],
+       "ignoreDependencies": [
+diff --git a/packages/rolldown/.gitignore b/packages/rolldown/.gitignore
+index 6febd29fac..bac93756b4 100644
+--- a/packages/rolldown/.gitignore
++++ b/packages/rolldown/.gitignore
+@@ -2,6 +2,10 @@
+ *.node
+ *.wasm
+ tests/watch/temp
++# Root entries napi writes next to the threadless loaders; nothing loads them.
++src/wasip1/binding.cjs
++src/wasip1/binding.d.cts
++src/wasip1/browser.js
+ lib
+ 
+ 
+diff --git a/packages/rolldown/build-binding.ts b/packages/rolldown/build-binding.ts
+index 4b38b3ac9a..80d1cbcf5d 100644
+--- a/packages/rolldown/build-binding.ts
++++ b/packages/rolldown/build-binding.ts
+@@ -1,5 +1,5 @@
+ import { execFileSync } from 'node:child_process';
+-import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
++import { existsSync, readFileSync, rmSync } from 'node:fs';
+ import { dirname, join } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ 
+@@ -20,9 +20,15 @@ const buildCommand = createBuildCommand(args);
+ const argsOptions = buildCommand.getOptions();
+ configureWasiRustc(argsOptions.target);
+ 
++// `napi.targets` lists only the threaded WASI flavor, and napi deletes an unlisted
++// flavor's files from its output directory, so the threadless flavor
++// (`@rolldown/workerd`) builds into its own one.
++// See internal-docs/workerd-managed-instance/implementation.md.
++const outputDir = argsOptions.target === WASI_SINGLE_TARGET ? 'src/wasip1' : 'src';
++
+ const napiArgs = {
+   ...argsOptions,
+-  outputDir: './src',
++  outputDir: `./${outputDir}`,
+   manifestPath: '../../crates/rolldown_binding/Cargo.toml',
+   platform: true,
+   package: 'rolldown_binding',
+@@ -41,35 +47,6 @@ const napiArgs = {
+ 
+ console.info('args:', napiArgs);
+ 
+-// `napi.targets` lists only the threaded WASI flavor; `@rolldown/workerd` ships
+-// the threadless wasm. napi deletes an unlisted flavor's files unless it builds
+-// that flavor, and then adds the flavor to the root loader. So the threadless
+-// build and the other builds each leave the other's files alone.
+-// See internal-docs/workerd-managed-instance/implementation.md.
+-const ROOT_LOADERS = ['binding.cjs', 'binding.d.cts', 'browser.js'];
+-if (argsOptions.target === WASI_SINGLE_TARGET) {
+-  // A threadless build killed earlier can leave these set aside; napi would then write its own.
+-  const missing = ROOT_LOADERS.filter((name) => !existsSync(join(SOURCE_DIR, name)));
+-  if (missing.length > 0) {
+-    throw new Error(
+-      `${missing.join(', ')} missing from packages/rolldown/src: run \`git checkout -- packages/rolldown/src\``,
+-    );
+-  }
+-}
+-const restoreSetAside = setAside(
+-  argsOptions.target === WASI_SINGLE_TARGET
+-    ? (name) => ROOT_LOADERS.includes(name)
+-    : (name) => /^rolldown-binding\.(?:wasip1[.-]|wasm32-wasip1\.)/.test(name),
+-);
+-for (const [signal, code] of [
+-  ['SIGINT', 130],
+-  ['SIGTERM', 143],
+-] as const) {
+-  process.once(signal, () => {
+-    restoreSetAside();
+-    process.exit(code);
+-  });
+-}
+ try {
+   const { task } = await napiCli.build(napiArgs);
+   await task;
+@@ -79,29 +56,13 @@ try {
+ } catch (error) {
+   // remove previous build artifacts
+   console.error(error);
+-  for (const file of globSync('src/rolldown-binding.*.{node,wasm}', {
++  for (const file of globSync(`${outputDir}/rolldown-binding.*.{node,wasm}`, {
+     absolute: true,
+     cwd: __dirname,
+   })) {
+     rmSync(file, { force: true, recursive: true });
+   }
+   process.exitCode = 1;
+-} finally {
+-  restoreSetAside();
+-}
+-
+-function setAside(match: (name: string) => boolean): () => void {
+-  const names = readdirSync(SOURCE_DIR).filter(match);
+-  if (names.length === 0) return () => {};
+-  const dir = mkdtempSync(join(__dirname, '.build-binding-set-aside-'));
+-  for (const name of names) renameSync(join(SOURCE_DIR, name), join(dir, name));
+-  let restored = false;
+-  return () => {
+-    if (restored) return;
+-    restored = true;
+-    for (const name of names) renameSync(join(dir, name), join(SOURCE_DIR, name));
+-    rmSync(dir, { recursive: true, force: true });
+-  };
+ }
+ 
+ function configureWasiRustc(target: unknown): void {
+diff --git a/packages/rolldown/build.ts b/packages/rolldown/build.ts
+index 804b494046..2c9c5c32da 100644
+--- a/packages/rolldown/build.ts
++++ b/packages/rolldown/build.ts
+@@ -82,14 +82,14 @@ const buildMeta = (function makeBuildMeta() {
+ })();
+ 
+ const bindingFile = nodePath.resolve('src/binding.cjs');
+-const bindingFileWasi = nodePath.resolve(
+-  buildMeta.wasmSingleThread ? 'src/rolldown-binding.wasip1.cjs' : 'src/rolldown-binding.wasi.cjs',
+-);
+-const bindingFileWasiBrowser = nodePath.resolve(
+-  buildMeta.wasmSingleThread
+-    ? 'src/rolldown-binding.wasip1-browser.js'
+-    : 'src/rolldown-binding.wasi-browser.js',
+-);
++// The threadless (wasm32-wasip1) flavor's own napi output directory.
++const threadlessDir = nodePath.resolve('src/wasip1');
++const bindingFileWasi = buildMeta.wasmSingleThread
++  ? nodePath.join(threadlessDir, 'rolldown-binding.wasip1.cjs')
++  : nodePath.resolve('src/rolldown-binding.wasi.cjs');
++const bindingFileWasiBrowser = buildMeta.wasmSingleThread
++  ? nodePath.join(threadlessDir, 'rolldown-binding.wasip1-browser.js')
++  : nodePath.resolve('src/rolldown-binding.wasi-browser.js');
+ const threadedWasiLoaderArtifactDir = nodePath.resolve('artifacts/threaded-wasi-loaders');
+ const threadedWasiFiles = {
+   binding: nodePath.resolve('src/rolldown-binding.wasi.cjs'),
+@@ -148,8 +148,11 @@ if (buildMeta.target === 'browser-pkg') {
+ 
+   if (buildMeta.target === 'workerd-pkg') {
+     await bundleManagedWorkerdLoaders();
+-    for (const file of ['rolldown-binding.wasm32-wasip1.wasm', 'workerd-wasm.d.ts']) {
+-      fs.copyFileSync(nodePath.resolve('src', file), nodePath.join(buildMeta.buildOutputDir, file));
++    for (const file of [
++      nodePath.join(threadlessDir, 'rolldown-binding.wasm32-wasip1.wasm'),
++      nodePath.resolve('src/workerd-wasm.d.ts'),
++    ]) {
++      fs.copyFileSync(file, nodePath.join(buildMeta.buildOutputDir, nodePath.basename(file)));
+     }
+     return;
+   }
+@@ -429,7 +432,7 @@ const WORKERD_PROXY_SKIPPED_EXPORTS: ReadonlySet<string> = new Set([
+ // The names the cli wrote into the `napi-rs-artifact-metadata` header on the
+ // first line of the threadless loader.
+ function readWasip1ArtifactExports(): string[] {
+-  const loaderPath = nodePath.resolve('src/rolldown-binding.wasip1.cjs');
++  const loaderPath = nodePath.join(threadlessDir, 'rolldown-binding.wasip1.cjs');
+   const firstLine = fs.readFileSync(loaderPath, 'utf8').split('\n', 1)[0];
+   const marker = 'napi-rs-artifact-metadata:';
+   const markerIndex = firstLine.indexOf(marker);
+@@ -496,7 +499,7 @@ function aliasWorkerdPipelineModules(): Plugin {
+ // no longer imports it, since the instances would then run unguarded.
+ // See internal-docs/workerd-managed-instance/implementation.md.
+ function guardWorkerdWasmBoundary(): Plugin {
+-  const deferredLoader = nodePath.resolve('src/rolldown-binding.wasip1-deferred.js');
++  const deferredLoader = nodePath.join(threadlessDir, 'rolldown-binding.wasip1-deferred.js');
+   const guardedRuntime = nodePath.resolve('src/workerd-wasm-runtime.js');
+   let guarded = false;
+   return {
+@@ -533,7 +536,10 @@ function resolveWasiBinding(isBrowserBuild?: boolean): Plugin {
+         if (resolution?.id === bindingFile) {
+           // Let .d.ts importers resolve normally so binding types get bundled inline
+           if (importer && /\.d\.[cm]?ts$/.test(importer)) return resolution;
+-          const id = isBrowserBuild ? bindingFileWasiBrowser : bindingFileWasi;
++          const loader = isBrowserBuild ? bindingFileWasiBrowser : bindingFileWasi;
++          // CopyAddonPlugin copies the loader into the dist root, so render the import
++          // as if the loader sat next to `src/binding.cjs`.
++          const id = nodePath.join(nodePath.dirname(bindingFile), nodePath.basename(loader));
+           return { id, external: 'relative' };
+         }
+ 
+diff --git a/packages/rolldown/copy-addon-plugin.ts b/packages/rolldown/copy-addon-plugin.ts
+index e0080c6c83..64ff730afc 100644
+--- a/packages/rolldown/copy-addon-plugin.ts
++++ b/packages/rolldown/copy-addon-plugin.ts
+@@ -10,9 +10,9 @@ interface CopyAddonPluginOptions {
+   wasmSingleThread?: boolean;
+ }
+ 
+-// Per-flavor WASI artifact sets, named distinctly so both can co-exist under
+-// packages/rolldown/src: threaded uses the `wasm32-wasi`/`wasi` stems,
+-// single-thread uses `wasm32-wasip1`/`wasip1` and ships no worker scripts.
++// Per-flavor WASI artifact sets: threaded in `src` with the `wasm32-wasi`/`wasi`
++// stems, single-thread in `src/wasip1` with the `wasm32-wasip1`/`wasip1` stems and
++// no worker scripts.
+ const WASM_FILE_LIST_THREADED = [
+   'rolldown-binding.wasm32-wasi.wasm',
+   'rolldown-binding.wasi-browser.js',
+@@ -36,7 +36,8 @@ export const CopyAddonPlugin = ({
+   const addonsToEmit = new Map<string, string>();
+   let outputDir = '';
+   if (desireWasmFiles) {
+-    const srcDir = join(fileURLToPath(import.meta.url), '..', 'src');
++    const flavorDir = wasmSingleThread ? 'src/wasip1' : 'src';
++    const srcDir = join(fileURLToPath(import.meta.url), '..', flavorDir);
+     const wasmFileList = wasmSingleThread ? WASM_FILE_LIST_SINGLE : WASM_FILE_LIST_THREADED;
+     for (const file of wasmFileList) {
+       addonsToEmit.set(join(srcDir, file), '');
+diff --git a/packages/rolldown/src/binding-workerd-proxy.ts b/packages/rolldown/src/binding-workerd-proxy.ts
+index 31c24b349e..20357fbac5 100644
+--- a/packages/rolldown/src/binding-workerd-proxy.ts
++++ b/packages/rolldown/src/binding-workerd-proxy.ts
+@@ -6,7 +6,7 @@
+ // The binding exports themselves are not listed here: while bundling,
+ // `aliasWorkerdPipelineModules` in `build.ts` appends one
+ // `export const X = lazyExport('X')` per name in the `napi-rs-artifact-metadata`
+-// header of `src/rolldown-binding.wasip1.cjs`, minus the names it skips.
++// header of `src/wasip1/rolldown-binding.wasip1.cjs`, minus the names it skips.
+ import type { BindingRuntimeCapabilities } from './binding.cjs';
+ 
+ type BindingExports = Record<PropertyKey, unknown>;
+diff --git a/packages/rolldown/src/rolldown-binding.wasip1-browser.js b/packages/rolldown/src/wasip1/rolldown-binding.wasip1-browser.js
+similarity index 100%
+rename from packages/rolldown/src/rolldown-binding.wasip1-browser.js
+rename to packages/rolldown/src/wasip1/rolldown-binding.wasip1-browser.js
+diff --git a/packages/rolldown/src/rolldown-binding.wasip1-deferred.d.ts b/packages/rolldown/src/wasip1/rolldown-binding.wasip1-deferred.d.ts
+similarity index 100%
+rename from packages/rolldown/src/rolldown-binding.wasip1-deferred.d.ts
+rename to packages/rolldown/src/wasip1/rolldown-binding.wasip1-deferred.d.ts
+diff --git a/packages/rolldown/src/rolldown-binding.wasip1-deferred.js b/packages/rolldown/src/wasip1/rolldown-binding.wasip1-deferred.js
+similarity index 100%
+rename from packages/rolldown/src/rolldown-binding.wasip1-deferred.js
+rename to packages/rolldown/src/wasip1/rolldown-binding.wasip1-deferred.js
+diff --git a/packages/rolldown/src/rolldown-binding.wasip1.cjs b/packages/rolldown/src/wasip1/rolldown-binding.wasip1.cjs
+similarity index 100%
+rename from packages/rolldown/src/rolldown-binding.wasip1.cjs
+rename to packages/rolldown/src/wasip1/rolldown-binding.wasip1.cjs
+diff --git a/packages/rolldown/src/rolldown-binding.wasip1.d.cts b/packages/rolldown/src/wasip1/rolldown-binding.wasip1.d.cts
+similarity index 100%
+rename from packages/rolldown/src/rolldown-binding.wasip1.d.cts
+rename to packages/rolldown/src/wasip1/rolldown-binding.wasip1.d.cts
+diff --git a/packages/rolldown/src/workerd-managed-instance.ts b/packages/rolldown/src/workerd-managed-instance.ts
+index 945f71afd1..46f325fa8c 100644
+--- a/packages/rolldown/src/workerd-managed-instance.ts
++++ b/packages/rolldown/src/workerd-managed-instance.ts
+@@ -15,7 +15,7 @@ import {
+   type WasiBinding,
+   type WasiInstance,
+   type WasiModuleInput,
+-} from './rolldown-binding.wasip1-deferred.js';
++} from './wasip1/rolldown-binding.wasip1-deferred.js';
+ import * as bindingNamespace from './binding.cjs';
+ import { __enterWorkerdBinding, __exitWorkerdBinding } from './binding-workerd-proxy';
+ import { wasmTrapGuardOf, type WasmTrap } from './workerd-wasm-trap-guard';
+diff --git a/packages/rolldown/tests/wasi-declaration-consistency.test.ts b/packages/rolldown/tests/wasi-declaration-consistency.test.ts
+index 6da2bb08a0..789a5e062c 100644
+--- a/packages/rolldown/tests/wasi-declaration-consistency.test.ts
++++ b/packages/rolldown/tests/wasi-declaration-consistency.test.ts
+@@ -6,7 +6,7 @@ import { expect, test } from 'vitest';
+ const declarations = {
+   native: new URL('../src/binding.d.cts', import.meta.url),
+   threaded: new URL('../src/rolldown-binding.wasi.d.cts', import.meta.url),
+-  threadless: new URL('../src/rolldown-binding.wasip1.d.cts', import.meta.url),
++  threadless: new URL('../src/wasip1/rolldown-binding.wasip1.d.cts', import.meta.url),
+ } as const;
+ 
+ const targetNeutralTypes = [
+@@ -86,7 +86,7 @@ test('keeps the threaded and threadless WASI declarations byte-identical', async
+   expect(
+     threadless.split('\n'),
+     [
+-      '`src/rolldown-binding.wasip1.d.cts` has drifted from `src/rolldown-binding.wasi.d.cts`.',
++      '`src/wasip1/rolldown-binding.wasip1.d.cts` has drifted from `src/rolldown-binding.wasi.d.cts`.',
+       '',
+       'Each WASI build only writes the declaration of the flavor it builds, and a native build',
+       'writes each WASI declaration back unchanged, so the threadless one is left untouched. The tree',
+@@ -94,7 +94,7 @@ test('keeps the threaded and threadless WASI declarations byte-identical', async
+       'this file silently fell behind across merges from main.',
+       '',
+       'Normal fix: run `just build-rolldown-wasi-single` (or `just build-browser`) and commit the',
+-      'regenerated `packages/rolldown/src/rolldown-binding.wasip1.d.cts`.',
++      'regenerated `packages/rolldown/src/wasip1/rolldown-binding.wasip1.d.cts`.',
+       '',
+       'Exception: if the diff is only `node:stream/web` imports, `typeof global`, `Buffer` type',
+       'differences, or the per-flavor `__napiBindingTarget` literal, that is a legitimate',
+diff --git a/packages/rolldown/tests/workerd-artifacts.test.ts b/packages/rolldown/tests/workerd-artifacts.test.ts
+index 23b7e1cee2..73f34218f3 100644
+--- a/packages/rolldown/tests/workerd-artifacts.test.ts
++++ b/packages/rolldown/tests/workerd-artifacts.test.ts
+@@ -1,6 +1,6 @@
+-// These tests need what `just build-workerd` builds: the single-thread wasm in `src` and the
+-// `@rolldown/workerd` dist. `test:main` leaves this file out and `test:workerd` runs it; CI
+-// runs it in the WASI job, right after that job builds both.
++// These tests need what `just build-workerd` builds: the single-thread wasm in
++// `src/wasip1` and the `@rolldown/workerd` dist. `test:main` leaves this file out and
++// `test:workerd` runs it; CI runs it in the WASI job, right after that job builds both.
+ import { spawnSync } from 'node:child_process';
+ import { Buffer as NodeBuffer } from 'node:buffer';
+ import { existsSync } from 'node:fs';
+@@ -8,7 +8,10 @@ import { readFile } from 'node:fs/promises';
+ import { createRequire } from 'node:module';
+ import { fileURLToPath, pathToFileURL } from 'node:url';
+ import { describe, expect, test, vi } from 'vitest';
+-import { getDeferredRuntimeStats, WASM_MEMORY } from '../src/rolldown-binding.wasip1-deferred.js';
++import {
++  getDeferredRuntimeStats,
++  WASM_MEMORY,
++} from '../src/wasip1/rolldown-binding.wasip1-deferred.js';
+ import type { OutputChunk } from '../src/types/rolldown-output';
+ import * as sourceWorkerd from '../src/workerd';
+ import { instanceExports, runOperation } from '../src/workerd-managed-instance';
+@@ -16,7 +19,7 @@ import { instanceExports, runOperation } from '../src/workerd-managed-instance';
+ const { createInstance } = sourceWorkerd;
+ 
+ const wasmPath = fileURLToPath(
+-  new URL('../src/rolldown-binding.wasm32-wasip1.wasm', import.meta.url),
++  new URL('../src/wasip1/rolldown-binding.wasm32-wasip1.wasm', import.meta.url),
+ );
+ const distDir = new URL('../../workerd/dist/', import.meta.url);
+ const distWorkerdPath = fileURLToPath(new URL('workerd.mjs', distDir));
+diff --git a/packages/rolldown/tests/workerd-build.test.ts b/packages/rolldown/tests/workerd-build.test.ts
+index 89e33e3c1a..b71bf40c64 100644
+--- a/packages/rolldown/tests/workerd-build.test.ts
++++ b/packages/rolldown/tests/workerd-build.test.ts
+@@ -159,7 +159,7 @@ describe('workerd build() on a caller-owned instance', () => {
+         return { output: [] };
+       },
+     }));
+-    vi.doMock('../src/rolldown-binding.wasip1-deferred.js', () => ({
++    vi.doMock('../src/wasip1/rolldown-binding.wasip1-deferred.js', () => ({
+       createInstance: async () => ({
+         exports: {},
+         memoryBytes: 65_536,
+@@ -207,7 +207,7 @@ describe('workerd build() on a caller-owned instance', () => {
+     } finally {
+       vi.doUnmock('../src/binding.cjs');
+       vi.doUnmock('../src/api/build');
+-      vi.doUnmock('../src/rolldown-binding.wasip1-deferred.js');
++      vi.doUnmock('../src/wasip1/rolldown-binding.wasip1-deferred.js');
+       vi.doUnmock('../src/workerd-wasm-trap-guard');
+       vi.resetModules();
+     }
+@@ -229,7 +229,7 @@ describe('workerd operations when the instance traps', () => {
+     vi.doMock('../src/binding.cjs', () => ({ __isWorkerdBindingProxy: true }));
+     vi.doMock('../src/api/build', () => ({ build: () => buildImpl() }));
+     vi.doMock('../src/utils/transform', () => ({ transformSync: () => transformImpl() }));
+-    vi.doMock('../src/rolldown-binding.wasip1-deferred.js', () => ({
++    vi.doMock('../src/wasip1/rolldown-binding.wasip1-deferred.js', () => ({
+       WASM_MEMORY: { maximumPages: 65_536, pageBytes: 65_536 },
+       createInstance: async () => {
+         const name = `loader ${loaders++}`;
+@@ -321,7 +321,7 @@ describe('workerd operations when the instance traps', () => {
+       vi.doUnmock('../src/binding.cjs');
+       vi.doUnmock('../src/api/build');
+       vi.doUnmock('../src/utils/transform');
+-      vi.doUnmock('../src/rolldown-binding.wasip1-deferred.js');
++      vi.doUnmock('../src/wasip1/rolldown-binding.wasip1-deferred.js');
+       vi.doUnmock('../src/workerd-wasm-trap-guard');
+       vi.resetModules();
+     }
+@@ -331,7 +331,7 @@ describe('workerd operations when the instance traps', () => {
+     let disposeCalls = 0;
+     vi.resetModules();
+     vi.doMock('../src/binding.cjs', () => ({ __isWorkerdBindingProxy: true }));
+-    vi.doMock('../src/rolldown-binding.wasip1-deferred.js', () => ({
++    vi.doMock('../src/wasip1/rolldown-binding.wasip1-deferred.js', () => ({
+       createInstance: async () => ({
+         exports: {},
+         memoryBytes: 65_536,
+@@ -350,7 +350,7 @@ describe('workerd operations when the instance traps', () => {
+       expect(disposeCalls).toBe(1);
+     } finally {
+       vi.doUnmock('../src/binding.cjs');
+-      vi.doUnmock('../src/rolldown-binding.wasip1-deferred.js');
++      vi.doUnmock('../src/wasip1/rolldown-binding.wasip1-deferred.js');
+       vi.resetModules();
+     }
+   });
+diff --git a/packages/rolldown/tests/workerd-loader.test.ts b/packages/rolldown/tests/workerd-loader.test.ts
+index 07f1a1d148..f02d9cef0f 100644
+--- a/packages/rolldown/tests/workerd-loader.test.ts
++++ b/packages/rolldown/tests/workerd-loader.test.ts
+@@ -2,13 +2,13 @@ import { Buffer as NodeBuffer } from 'node:buffer';
+ import { readFile } from 'node:fs/promises';
+ import { createRequire } from 'node:module';
+ import { fileURLToPath } from 'node:url';
+-import { getDeferredRuntimeStats } from '../src/rolldown-binding.wasip1-deferred.js';
++import { getDeferredRuntimeStats } from '../src/wasip1/rolldown-binding.wasip1-deferred.js';
+ import { createInstance } from '../src/workerd';
+ import { describe, expect, test, vi } from 'vitest';
+ 
+ // Resolved the way the generated loaders resolve it, from the rolldown package.
+ const { installCurrentThreadHosts } = createRequire(
+-  fileURLToPath(new URL('../src/rolldown-binding.wasip1-browser.js', import.meta.url)),
++  fileURLToPath(new URL('../src/wasip1/rolldown-binding.wasip1-browser.js', import.meta.url)),
+ )('@napi-rs/async-runtime') as {
+   installCurrentThreadHosts: (
+     binding: object,
+@@ -16,7 +16,10 @@ const { installCurrentThreadHosts } = createRequire(
+   ) => () => void;
+ };
+ 
+-const browserLoaderPath = new URL('../src/rolldown-binding.wasip1-browser.js', import.meta.url);
++const browserLoaderPath = new URL(
++  '../src/wasip1/rolldown-binding.wasip1-browser.js',
++  import.meta.url,
++);
+ 
+ let nextMockHostRegistration = 1;
+ 
+@@ -313,7 +316,7 @@ describe.sequential('managed workerd loader', () => {
+     let instance!: any;
+     let managed!: any;
+     vi.resetModules();
+-    vi.doMock('../src/rolldown-binding.wasip1-deferred.js', () => ({
++    vi.doMock('../src/wasip1/rolldown-binding.wasip1-deferred.js', () => ({
+       createInstance: async () => ({
+         exports: {},
+         memory: new WebAssembly.Memory({ initial: 1, maximum: 1 }),
+@@ -354,7 +357,7 @@ describe.sequential('managed workerd loader', () => {
+       await instance.dispose();
+       expect(disposeCalls).toBe(2);
+     } finally {
+-      vi.doUnmock('../src/rolldown-binding.wasip1-deferred.js');
++      vi.doUnmock('../src/wasip1/rolldown-binding.wasip1-deferred.js');
+       vi.resetModules();
+     }
+   });
+@@ -362,7 +365,7 @@ describe.sequential('managed workerd loader', () => {
+   test('keeps the raw binding exports off the public handle', async () => {
+     const rawExports = { getRuntimeCapabilities: () => ({ target: 'wasi' }) };
+     vi.resetModules();
+-    vi.doMock('../src/rolldown-binding.wasip1-deferred.js', () => ({
++    vi.doMock('../src/wasip1/rolldown-binding.wasip1-deferred.js', () => ({
+       createInstance: async () => ({
+         exports: rawExports,
+         memory: new WebAssembly.Memory({ initial: 1, maximum: 1 }),
+@@ -388,7 +391,7 @@ describe.sequential('managed workerd loader', () => {
+         'This workerd Rolldown instance has been disposed',
+       );
+     } finally {
+-      vi.doUnmock('../src/rolldown-binding.wasip1-deferred.js');
++      vi.doUnmock('../src/wasip1/rolldown-binding.wasip1-deferred.js');
+       vi.resetModules();
+     }
+   });
+diff --git a/packages/workerd-tests/memory.mjs b/packages/workerd-tests/memory.mjs
+index 9dfada1930..0f05c0a1fd 100644
+--- a/packages/workerd-tests/memory.mjs
++++ b/packages/workerd-tests/memory.mjs
+@@ -14,11 +14,11 @@ const rounds = Number(args.get('--rounds') ?? 3);
+ const maxRssGrowthMb = Number(args.get('--max-rss-growth-mb') ?? Number.POSITIVE_INFINITY);
+ const loaderPath = path.resolve(
+   repoRoot,
+-  args.get('--loader') ?? 'packages/rolldown/src/rolldown-binding.wasip1-deferred.js',
++  args.get('--loader') ?? 'packages/rolldown/src/wasip1/rolldown-binding.wasip1-deferred.js',
+ );
+ const wasmPath = path.resolve(
+   repoRoot,
+-  args.get('--wasm') ?? 'packages/rolldown/src/rolldown-binding.wasm32-wasip1.wasm',
++  args.get('--wasm') ?? 'packages/rolldown/src/wasip1/rolldown-binding.wasm32-wasip1.wasm',
+ );
+ 
+ if (!Number.isInteger(concurrency) || concurrency < 1) {
+diff --git a/vite.config.ts b/vite.config.ts
+index bfa150538b..2ad769e472 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -21,6 +21,7 @@ export default defineConfig({
+       'packages/rolldown/src/binding.*',
+       'packages/rolldown/src/rolldown-binding.*',
+       'packages/rolldown/src/wasi-worker*.mjs',
++      'packages/rolldown/src/wasip1/**',
+       'packages/test-dev-server/tests/fixtures/**',
+       'packages/test-dev-server/tests/playground/**',
+       'packages/vite-tests/repo/**',
+@@ -139,13 +140,9 @@ export default defineConfig({
+       'packages/rolldown/src/rolldown-binding.wasi.d.cts',
+       'packages/rolldown/src/rolldown-binding.wasi-browser.js',
+       'packages/rolldown/src/rolldown-binding.wasi.cjs',
+-      'packages/rolldown/src/rolldown-binding.wasip1.d.cts',
+-      'packages/rolldown/src/rolldown-binding.wasip1.cjs',
+-      'packages/rolldown/src/rolldown-binding.wasip1-browser.js',
+-      'packages/rolldown/src/rolldown-binding.wasip1-deferred.js',
+-      'packages/rolldown/src/rolldown-binding.wasip1-deferred.d.ts',
+       'packages/rolldown/src/wasi-worker-browser.mjs',
+       'packages/rolldown/src/wasi-worker.mjs',
++      'packages/rolldown/src/wasip1/**',
+       'packages/rolldown/tests/fixtures/misc/error/diagnostics/**/*.js',
+       'packages/rolldown/tests/fixtures/misc/error/json-parse-id/data.json',
+       'packages/rolldown/tests/stability/issue-3453/src',
