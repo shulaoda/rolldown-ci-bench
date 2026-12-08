@@ -1,6 +1,7 @@
 name: Tests
 run-name: ${{ inputs.title || 'Tests' }}
 
+# r118chk: independent check of r118. Same as r118, plus the real cleanup step between `steps` and `post`.
 # r118: disk use of rolldown's cargo-test job on Windows. Each job copies the job's shape
 # (Dev Drive with the Rust and pnpm homes and the target dir, setup-rust, setup-vp), checks out
 # `sha` first, then runs `steps` (harness/r118-plan.sh): commits checked out in one target dir,
@@ -17,7 +18,7 @@ on:
         required: false
         default: rolldown/rolldown
       jobs:
-        description: 'JSON list of {name, os, drive, sha, pr, vp, submodules, steps}'
+        description: 'JSON list of {name, os, drive, sha, pr, vp, submodules, steps, yamlclean, post}'
         required: true
 
 permissions:
@@ -88,11 +89,31 @@ jobs:
         env:
           STEPS: ${{ toJSON(matrix.job.steps) }}
           INSTA_UPDATE: no
+          LOGDIR: logs/pre
         run: |
-          bash ../rcb-harness/r118-plan.sh
-          { cat logs/steps.md; echo; cat logs/detail.md; } >> "$GITHUB_STEP_SUMMARY"
+          bash ../rcb-harness/r118chk-plan.sh
+          { echo "## pre"; cat logs/pre/steps.md; echo; cat logs/pre/detail.md; } >> "$GITHUB_STEP_SUMMARY"
           # Fail the job when a step failed, after the summary is written.
-          ! grep -E '^\| [^|]+ \| [1-9]' logs/steps.md
+          ! grep -E '^\| [^|]+ \| [1-9]' logs/pre/steps.md
+
+      # r118chk: exact copy of the step in rolldown r118 3b2f925959 (.github/workflows/reusable-cargo-test.yml),
+      # plus the per-job switch.
+      - name: Remove cached workspace crates
+        if: runner.os == 'Windows' && matrix.job.yamlclean
+        shell: bash
+        run: cargo clean $(cargo metadata --no-deps --format-version 1 | jq -j '.packages[] | " -p " + .name')
+
+      - name: Run the post steps
+        if: matrix.job.post
+        shell: bash
+        env:
+          STEPS: ${{ toJSON(matrix.job.post) }}
+          INSTA_UPDATE: no
+          LOGDIR: logs/post
+        run: |
+          bash ../rcb-harness/r118chk-plan.sh
+          { echo "## post"; cat logs/post/steps.md; echo; cat logs/post/detail.md; } >> "$GITHUB_STEP_SUMMARY"
+          ! grep -E '^\| [^|]+ \| [1-9]' logs/post/steps.md
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v5.0.0
         with:
