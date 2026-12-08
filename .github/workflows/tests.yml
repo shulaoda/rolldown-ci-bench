@@ -160,11 +160,11 @@ jobs:
         working-directory: packages/rolldown/tests
         run: |
           ok=0
-          for i in $(seq 1 10); do
+          for i in $(seq 1 30); do
             if ROLLDOWN_WORKER_THREADS=4 node fixtures/async-runtime-worker-teardown/runtime-restart-child.mjs > "$GITHUB_WORKSPACE/logs/restart-$i.json" 2>&1; then ok=$((ok+1)); fi
             cat "$GITHUB_WORKSPACE/logs/restart-$i.json"
           done
-          echo "restart child: $ok/10 rc=0; run 1: $(head -c 600 "$GITHUB_WORKSPACE/logs/restart-1.json")" >> "$GITHUB_WORKSPACE/logs/summary.txt"
+          echo "restart child: $ok/30 rc=0; run 1: $(head -c 600 "$GITHUB_WORKSPACE/logs/restart-1.json")" >> "$GITHUB_WORKSPACE/logs/summary.txt"
       - name: Summary
         if: always()
         shell: bash

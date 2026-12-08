@@ -886,13 +886,14 @@ index 9023957b60..b4383ec79d 100644
  function createInputOptions(name) {
 diff --git a/packages/rolldown/tests/fixtures/async-runtime-worker-teardown/runtime-restart-child.mjs b/packages/rolldown/tests/fixtures/async-runtime-worker-teardown/runtime-restart-child.mjs
 new file mode 100644
-index 0000000000..aa13ce8e61
+index 0000000000..30cde5e8f2
 --- /dev/null
 +++ b/packages/rolldown/tests/fixtures/async-runtime-worker-teardown/runtime-restart-child.mjs
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,50 @@
 +import { execFileSync } from 'node:child_process';
 +import { once } from 'node:events';
 +import { readdirSync } from 'node:fs';
++import { setTimeout } from 'node:timers/promises';
 +import { Worker } from 'node:worker_threads';
 +
 +// This thread never loads rolldown, so each worker's exit tears down the last
@@ -911,9 +912,22 @@ index 0000000000..aa13ce8e61
 +    await worker.terminate();
 +  }
 +  const [exitCode] = await exited;
-+  rounds.push({ mode, built, exitCode, threadsAlive, threadsAfterExit: countThreads() });
++  const threadsAfterExit = await settledThreadCount(threadsAlive);
++  rounds.push({ mode, built, exitCode, threadsAlive, threadsAfterExit });
 +}
 +console.log(JSON.stringify(rounds));
++
++// A thread that was just joined can stay listed for a moment.
++async function settledThreadCount(threadsAlive) {
++  const expected = threadsAlive - Number(process.env.ROLLDOWN_WORKER_THREADS);
++  const deadline = Date.now() + 2000;
++  let count = countThreads();
++  while (count !== null && count > expected && Date.now() < deadline) {
++    await setTimeout(10);
++    count = countThreads();
++  }
++  return count;
++}
 +
 +function countThreads() {
 +  if (process.platform === 'linux') {
