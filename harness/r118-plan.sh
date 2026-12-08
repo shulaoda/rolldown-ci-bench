@@ -45,7 +45,7 @@ for i in $(seq 0 $((n - 1))); do
   t0=$(node -p 'Date.now()')
   s=$(date +%s)
   if [ "$cmd" = clean-ws ]; then
-    cargo clean $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | "-p " + .name') > "logs/$label.log" 2>&1
+    cargo clean $(cargo metadata --no-deps --format-version 1 | jq -j '.packages[] | " -p " + .name') > "logs/$label.log" 2>&1
   else
     bash -c "$cmd" > "logs/$label.log" 2>&1
   fi
@@ -59,7 +59,7 @@ for i in $(seq 0 $((n - 1))); do
   sz() { du -sb "$1" 2>/dev/null | cut -f1; }
   T=$(sz "$DRIVE/target"); C=$(sz "$DRIVE/.cargo"); R=$(sz "$DRIVE/.rustup"); P=$(sz "$DRIVE/.pnpm")
   echo "| $label | $rc | $((e - s)) | $crates | $(gib $((CAP - F))) | $(gib "$MF") | $(gib "${T:-0}") | $(gib "${C:-0}") | $(gib "${R:-0}") | $(gib "${P:-0}") |" | tee -a logs/steps.md
-  members=$(cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r '[.packages[].name] | join(",")')
+  members=$(cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r '[.packages[].name] | join(",")' | tr -d '\r')
   {
     echo "### $label (rc $rc)"
     node "$H/r118-du.mjs" "$DRIVE/target" "$members" "logs/$label-du.json"
