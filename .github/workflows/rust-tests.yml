@@ -1,0 +1,77 @@
+name: Rust tests
+run-name: ${{ inputs.title || 'Rust tests' }}
+
+# Runs `just test-rust` on one rolldown commit plus an optional patch from patches/.
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: Name of this run in the Actions list
+        required: false
+        default: ''
+      sha:
+        description: Full commit sha of rolldown/rolldown
+        required: true
+      patch:
+        description: A file under patches/ in this repo, applied with git apply
+        required: false
+        default: ''
+      os:
+        description: JSON list of runner labels
+        required: false
+        default: '["ubuntu-24.04","ubuntu-24.04-arm"]'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: cargo test on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      RUST_BACKTRACE: '1'
+      INSTA_UPDATE: 'no'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+      - name: Fetch rolldown
+        env:
+          SHA: ${{ inputs.sha }}
+          PATCH: ${{ inputs.patch }}
+        run: |
+          if [ -n "$PATCH" ]; then
+            case "$PATCH" in patches/*) ;; *) echo "patch must be under patches/"; exit 1 ;; esac
+            cp "ci/$PATCH" "$RUNNER_TEMP/build.patch"
+          fi
+          rm -rf ci
+          git init -q .
+          git remote add origin https://github.com/rolldown/rolldown.git
+          git fetch -q --depth 1 origin "$SHA"
+          git checkout -q --detach "$SHA"
+          if [ -n "$PATCH" ]; then
+            git apply --whitespace=nowarn "$RUNNER_TEMP/build.patch"
+            git add -A && git -c user.name=rcb -c user.email=rcb@localhost commit -qm "$PATCH"
+          fi
+          git submodule update --init --depth 1
+          git log -2 --format='%H %s'
+      - uses: oxc-project/setup-rust@4dc431aba28c370e3e1d46d888304ed8fa0b8682 # v1.0.19
+        with:
+          tools: just
+          cache-key: rcb-rust-tests
+          save-cache: false
+      - uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
+        with:
+          version: '1.11.1'
+          node-version: 24
+          cache: true
+      - run: just test-rust
+      - name: No snapshot changed
+        if: ${{ !cancelled() }}
+        run: git status --short && git diff --exit-code
