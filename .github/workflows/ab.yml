@@ -16,7 +16,7 @@ on:
         required: false
         default: ''
       cases:
-        description: Comma-separated cases, or "all" (the 15 cases). Also: scb, docmost, docmost:<builds>, three:<copies>x<builds>
+        description: 'Comma-separated cases, or "all" (the 15 cases), or scb, docmost, docmost:<builds>, three:<copies>x<builds>'
         required: false
         default: all
       rounds:
