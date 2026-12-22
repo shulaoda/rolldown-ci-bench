@@ -30,6 +30,14 @@ on:
         description: How many times to run cargo test -p rolldown_utils
         required: false
         default: '5'
+      stress:
+        description: Run only harness/stress (exits, killed workers, concurrent builds) with this many seconds per part
+        required: false
+        default: ''
+      stress-env:
+        description: One NAME=value for the stress run
+        required: false
+        default: 'STRESS=1'
       os:
         description: JSON list of runner labels
         required: false
@@ -67,6 +75,7 @@ jobs:
             case "$PATCH" in patches/*) ;; *) echo "patch must be under patches/"; exit 1 ;; esac
             cp "ci/$PATCH" "$RUNNER_TEMP/build.patch"
           fi
+          cp -r ci/harness/stress "$RUNNER_TEMP/stress"
           rm -rf ci
           git init -q .
           git remote add origin "https://github.com/$REPO.git"
@@ -106,10 +115,21 @@ jobs:
       - id: build
         name: Build rolldown with the debug native binding
         run: just build-rolldown
+      - name: Stress
+        if: ${{ inputs.stress != '' }}
+        shell: bash
+        env:
+          SECONDS_PER_PART: ${{ inputs.stress }}
+          STRESS_ENV: ${{ inputs.stress-env }}
+        run: |
+          mkdir -p logs
+          if env "$STRESS_ENV" node "$RUNNER_TEMP/stress/run.mjs" packages/rolldown "$SECONDS_PER_PART" 2>&1 | tee logs/stress.log; then status=pass; else status=FAIL; fi
+          { echo "stress: $status"; cat logs/stress.log; } >> logs/summary.txt
       - name: Build `@rolldown/test-dev-server`
+        if: ${{ inputs.stress == '' }}
         run: vp run --filter '@rolldown/test-dev-server' build
       - name: cargo test -p rolldown_utils
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.stress == '' }}
         shell: bash
         env:
           RUNS: ${{ inputs.utils-runs }}
@@ -120,14 +140,14 @@ jobs:
             echo "run $i: $status, $(grep -a -E '^test result:' "logs/utils-$i.log" | sed -E 's/^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed.*/\2 passed, \3 failed/' | paste -sd '+' -), io_pool tests ok: $(grep -a -c -E 'io_pool::tests::.* ok$' "logs/utils-$i.log")" >> logs/summary.txt
           done
       - name: test:main
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.stress == '' }}
         shell: bash
         run: |
           mkdir -p logs
           if vp run --filter rolldown-tests test:main 2>&1 | tee logs/test-main.log; then status=pass; else status=FAIL; fi
           echo "test:main: $status, $(sed -E 's/\x1b\[[0-9;]*m//g' logs/test-main.log | grep -a -E '^ +(Test Files|Tests) ' | sed -E 's/ +/ /g' | paste -sd ';' -)" >> logs/summary.txt
       - name: test:watcher
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.stress == '' }}
         shell: bash
         run: |
           mkdir -p logs
