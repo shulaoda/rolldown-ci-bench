@@ -30,8 +30,32 @@ export const ALL_CASES = [
   'vite:three',
 ];
 
+// Real and generated projects that are not part of "all". Each one is a Vite build, set up on first
+// use by setup-cases.mjs. `<project>:<n>` runs n builds back to back in one process.
+export const PROJECTS = {
+  // The input of rolldown#11808: 18,000 generated React modules with long source map chains.
+  scb: { repo: 'https://github.com/magurotuna/sourcemap-chain-bench.git', commit: 'd68309ffdc7e73f1bdfdee0d97011ea7c5a8e764', cwd: '.', heap: 8192, install: ['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], after: [['npm', 'run', 'generate']] },
+  // Docmost, the client app only.
+  docmost: { repo: 'https://github.com/docmost/docmost.git', commit: 'b0185ffecb9af59892fe617c32def3530f1a9d8b', cwd: 'apps/client', install: ['pnpm', 'install', '--filter', 'client...', '--ignore-scripts', '--frozen-lockfile'], after: [] },
+};
+const PROJECT_CASE = /^(scb|docmost)(?::(\d+))?$/;
+// `three:<copies>x<builds>`: back-to-back builds of N copies of three.js r108 in one process.
+const THREE_CASE = /^three:(\d+)x(\d+)$/;
+export const isKnownCase = (name) => ALL_CASES.includes(name) || PROJECT_CASE.test(name) || THREE_CASE.test(name);
+export const projectOf = (name) => name.match(PROJECT_CASE)?.[1] ?? null;
+export const isThreeMulti = (name) => THREE_CASE.test(name);
+
 // The node arguments of one case, run in the benchmarks checkout with BENCH and PKG set.
 export function caseCommand(name, pkgDir, hookUrl) {
+  const three = name.match(THREE_CASE);
+  if (three) return { bench: 'three', outDir: 'none', cwd: '../three-multi', args: ['--import', hookUrl, path.resolve('harness', 'three-multi.mjs'), three[1], three[2]] };
+  const project = name.match(PROJECT_CASE);
+  if (project) {
+    const p = PROJECTS[project[1]];
+    const heap = p.heap ? [`--max-old-space-size=${p.heap}`] : [];
+    const vite = project[2] ? [path.resolve('harness', 'vite-multi.mjs'), project[2]] : ['node_modules/vite/bin/vite.js', 'build', '--logLevel', 'warn'];
+    return { bench: project[1], outDir: 'dist', cwd: path.join('..', 'projects', project[1], p.cwd), args: [...heap, '--import', hookUrl, ...vite] };
+  }
   const bench = name.replace(/^vite:/, '');
   if (name.startsWith('vite:')) {
     return {

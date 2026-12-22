@@ -16,7 +16,7 @@ on:
         required: false
         default: ''
       cases:
-        description: Comma-separated cases, or "all" (the 15 cases)
+        description: Comma-separated cases, or "all" (the 15 cases). Also: scb, docmost, docmost:<builds>, three:<copies>x<builds>
         required: false
         default: all
       rounds:
@@ -167,6 +167,8 @@ jobs:
         run: sudo mdutil -a -i off || true
       - name: Set up the cases
         run: node harness/setup-cases.mjs
+        env:
+          CASES: ${{ needs.plan.outputs.cases }}
       - name: Bench
         run: node harness/bench.mjs
         env:

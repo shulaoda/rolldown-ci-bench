@@ -139,7 +139,8 @@ function hashDir(dir) {
 function runOnce(name, variant, round, kind) {
   const pkgDir = pkgDirs[variant.name];
   const cmd = caseCommand(name, pkgDir, hookUrl);
-  const output = path.join(benchDir, cmd.outDir);
+  const cwd = path.resolve(benchDir, cmd.cwd ?? '.');
+  const output = path.join(cwd, cmd.outDir);
   if (kind === 'hash') fs.rmSync(output, { recursive: true, force: true });
   const usageFile = path.join(work, 'usage.json');
   const logFile = path.join(work, 'last.log');
@@ -147,7 +148,7 @@ function runOnce(name, variant, round, kind) {
   const fd = fs.openSync(logFile, 'w');
   const start = Math.round((Date.now() - started) / 100) / 10; // seconds since the bench started
   const child = spawnSync(python, [rtime, usageFile, process.execPath, ...cmd.args], {
-    cwd: benchDir,
+    cwd,
     env: { ...process.env, BENCH: cmd.bench, PKG: pkgDir, ...variant.env },
     stdio: ['ignore', fd, fd],
   });
@@ -158,6 +159,11 @@ function runOnce(name, variant, round, kind) {
       : { wall: null, user: null, sys: null, rss: null, code: -1, error: String(child.error ?? `rtime exited with ${child.status}`) };
   sample.round = round;
   sample.start = start;
+  const log = fs.readFileSync(logFile, 'utf8');
+  const times = log.match(/^TIMES (.*)$/m); // the builds of a multi-build case, ms each
+  if (times) sample.times = times[1].split(' ').map(Number);
+  const stats = log.match(/^RDSTAT .*$/gm); // lines an experiment patch prints
+  if (stats) sample.stats = stats;
   if (sample.code !== 0) {
     const kept = path.join(logDir, `${name.replace(':', '_')}.${variant.name}.r${round}.${kind}.log`);
     fs.copyFileSync(logFile, kept);

@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { BENCHMARKS, run } from './common.mjs';
+import { BENCHMARKS, PROJECTS, isThreeMulti, projectOf, readJson, run } from './common.mjs';
 
 const dir = path.resolve('work', 'benchmarks');
 fs.rmSync(dir, { recursive: true, force: true });
@@ -20,3 +20,26 @@ run(process.execPath, [path.join('benches', 'react-dashboard', 'generate.mjs')],
 const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'benches', 'react-dashboard', 'src', 'generated', 'manifest.json'), 'utf8'));
 if (manifest.runtimeModules !== 24122) console.log(`::warning::react-dashboard has ${manifest.runtimeModules} generated modules, the local suite has 24122`);
 console.log(`fixtures ready in ${dir}`);
+
+// Projects and three.js copies, only when a case of this run needs them.
+const cases = process.env.CASES ? JSON.parse(process.env.CASES) : [];
+function checkout(target, repo, commit) {
+  fs.mkdirSync(target, { recursive: true });
+  run('git', ['init', '-q'], { cwd: target });
+  run('git', ['fetch', '-q', '--depth', '1', repo, commit], { cwd: target });
+  run('git', ['checkout', '-q', 'FETCH_HEAD'], { cwd: target });
+}
+for (const name of new Set(cases.map(projectOf).filter(Boolean))) {
+  const p = PROJECTS[name];
+  const target = path.resolve('work', 'projects', name);
+  checkout(target, p.repo, p.commit);
+  const pnpm = (readJson(path.join(target, 'package.json')).packageManager ?? '').match(/^pnpm@([^+]+)/)?.[1];
+  if (p.install[0] === 'pnpm') run('npm', ['install', '-g', '--no-audit', '--no-fund', `pnpm@${pnpm ?? 'latest'}`]);
+  for (const [cmd, ...args] of [p.install, ...p.after]) run(cmd, args, { cwd: target, env: { CI: 'true' } });
+}
+if (cases.some(isThreeMulti)) {
+  const clone = path.resolve('work', 'three-r108');
+  checkout(clone, 'https://github.com/mrdoob/three.js.git', 'refs/tags/r108');
+  const target = path.resolve('work', 'three-multi');
+  for (let i = 1; i <= 80; i++) fs.cpSync(path.join(clone, 'src'), path.join(target, `copy${i}`), { recursive: true });
+}
