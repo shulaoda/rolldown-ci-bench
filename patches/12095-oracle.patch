@@ -123,7 +123,7 @@ index 9c165d0a69..dcf282d272 100644
  }
  
 diff --git a/crates/rolldown/src/utils/pre_process_ecma_ast.rs b/crates/rolldown/src/utils/pre_process_ecma_ast.rs
-index d19e3a33c3..08ec88cb7d 100644
+index d19e3a33c3..98dde1d368 100644
 --- a/crates/rolldown/src/utils/pre_process_ecma_ast.rs
 +++ b/crates/rolldown/src/utils/pre_process_ecma_ast.rs
 @@ -59,19 +59,177 @@ fn import_defer_removal_warning(
@@ -316,7 +316,32 @@ index d19e3a33c3..08ec88cb7d 100644
    /// Semantic statistics.
    stats: Stats,
  }
-@@ -99,17 +259,49 @@ impl PreProcessEcmaAst {
+@@ -93,23 +253,60 @@ pub struct PreProcessEcmaAst {
+ impl PreProcessEcmaAst {
+   #[expect(clippy::too_many_arguments)]
+   pub fn build(
++    &mut self,
++    ast: EcmaAst,
++    stable_id: &str,
++    module_id: &ModuleId,
++    should_warn_on_invalid_annotation: bool,
++    parsed_type: &OxcParseType,
++    replace_global_define_config: Option<&GlobalDefineConfig>,
++    bundle_options: &NormalizedBundlerOptions,
++    has_lazy_export: bool,
++    has_transform_ast_plugins: bool,
++  ) -> BuildResult<ParseToEcmaAstResult> {
++    let shadow_ast = ast.clone_with_another_arena();
++    let ret = self.build_inner(ast, stable_id, module_id, should_warn_on_invalid_annotation, parsed_type, replace_global_define_config, bundle_options, has_lazy_export, has_transform_ast_plugins);
++    drop(PreProcessEcmaAst { shadow: true, ..Default::default() }.build_inner(shadow_ast, stable_id, module_id, false, parsed_type, replace_global_define_config, bundle_options, has_lazy_export, has_transform_ast_plugins));
++    ret
++  }
++
++  #[expect(clippy::too_many_arguments)]
++  fn build_inner(
+     &mut self,
+     mut ast: EcmaAst,
+     stable_id: &str,
      module_id: &ModuleId,
      should_warn_on_invalid_annotation: bool,
      parsed_type: &OxcParseType,
@@ -326,20 +351,6 @@ index d19e3a33c3..08ec88cb7d 100644
      has_lazy_export: bool,
 +    has_transform_ast_plugins: bool,
    ) -> BuildResult<ParseToEcmaAstResult> {
-+    if !self.shadow {
-+      let shadow_ast = ast.clone_with_another_arena();
-+      drop(PreProcessEcmaAst { shadow: true, ..Default::default() }.build(
-+        shadow_ast,
-+        stable_id,
-+        module_id,
-+        false,
-+        parsed_type,
-+        replace_global_define_config,
-+        bundle_options,
-+        has_lazy_export,
-+        has_transform_ast_plugins,
-+      ));
-+    }
      let resolved_id = module_id.as_str();
      let source = ast.source().clone();
  
@@ -368,7 +379,7 @@ index d19e3a33c3..08ec88cb7d 100644
      });
  
      let diagnostics = semantic_ret.diagnostics;
-@@ -142,82 +334,48 @@ impl PreProcessEcmaAst {
+@@ -142,82 +339,48 @@ impl PreProcessEcmaAst {
  
      self.stats = semantic_ret.semantic.stats();
      let mut scoping = Some(semantic_ret.semantic.into_scoping());
@@ -484,7 +495,7 @@ index d19e3a33c3..08ec88cb7d 100644
        &mut warnings,
      )?;
      let preserve_jsx = transform_options.as_ref().is_some_and(|options| !options.jsx.jsx_plugin);
-@@ -225,6 +383,7 @@ impl PreProcessEcmaAst {
+@@ -225,6 +388,7 @@ impl PreProcessEcmaAst {
        // SAFETY: Transformer allocates new nodes in the program's arena.
        unsafe { ast.program_cell_mut() }.with_mut(|fields| {
          let scoping = self.recreate_scoping(&mut scoping, fields.program);
@@ -492,7 +503,7 @@ index d19e3a33c3..08ec88cb7d 100644
          // The source phase marker and import attributes are not part of the file name, e.g.
          // `_jsxFileName`.
          let stable_path = stable_id.strip_suffix(module_id.raw_id_suffix()).unwrap_or(stable_id);
-@@ -260,20 +419,19 @@ impl PreProcessEcmaAst {
+@@ -260,20 +424,19 @@ impl PreProcessEcmaAst {
  
      // Step 4: Run inject plugin.
      if !bundle_options.inject.is_empty() {
@@ -522,7 +533,7 @@ index d19e3a33c3..08ec88cb7d 100644
        // SAFETY: Compressor uses the program's arena for replacement nodes.
        unsafe { ast.program_cell_mut() }.with_mut(|WithMutFields { program, allocator, .. }| {
          let scoping = self.recreate_scoping(&mut scoping, program);
-@@ -285,20 +443,9 @@ impl PreProcessEcmaAst {
+@@ -285,20 +448,9 @@ impl PreProcessEcmaAst {
      // SAFETY: PreProcessor builds new nodes in the program's arena.
      let (scoping, import_defer_spans, facade_symbol_reserve) = unsafe { ast.program_cell_mut() }
        .with_mut(|WithMutFields { program, allocator, .. }| {
@@ -544,7 +555,7 @@ index d19e3a33c3..08ec88cb7d 100644
      warnings.extend(import_defer_spans.into_iter().map(|removal| {
        let (span, message) = import_defer_removal_warning(removal, is_dev_mode);
        BuildDiagnostic::oxc_error(
-@@ -330,6 +477,99 @@ impl PreProcessEcmaAst {
+@@ -330,6 +482,99 @@ impl PreProcessEcmaAst {
      })
    }
  
@@ -644,7 +655,7 @@ index d19e3a33c3..08ec88cb7d 100644
    /// oxc treats every call of a `@__NO_SIDE_EFFECTS__` binding as pure. Direct `eval` can replace
    /// a `let`, a `var` or a function declaration without a write reference, so drop the
    /// annotation of each such binding before the dead code elimination runs.
-@@ -337,6 +577,7 @@ impl PreProcessEcmaAst {
+@@ -337,6 +582,7 @@ impl PreProcessEcmaAst {
      &mut self,
      ast: &mut EcmaAst,
      scoping: &mut Option<Scoping>,
@@ -652,7 +663,7 @@ index d19e3a33c3..08ec88cb7d 100644
    ) {
      let scoping_ref = scoping.as_ref().unwrap();
      if !scoping_ref.root_scope_flags().contains_direct_eval() {
-@@ -357,7 +598,7 @@ impl PreProcessEcmaAst {
+@@ -357,7 +603,7 @@ impl PreProcessEcmaAst {
      // SAFETY: The visitor only clears annotations and rebuilds semantic IDs.
      unsafe { ast.program_cell_mut() }.with_mut(|WithMutFields { program, .. }| {
        ClearNoSideEffects { symbols: &symbols }.visit_program(program);
@@ -661,7 +672,7 @@ index d19e3a33c3..08ec88cb7d 100644
      });
    }
  
-@@ -372,12 +613,22 @@ impl PreProcessEcmaAst {
+@@ -372,12 +618,22 @@ impl PreProcessEcmaAst {
    fn build_scoping(&mut self, program: &Program<'_>, extra_symbols: u32) -> Scoping {
      let ret = semantic_builder_for_transform()
        // Preallocate memory for the underlying data structures.
@@ -685,7 +696,7 @@ index d19e3a33c3..08ec88cb7d 100644
  }
  
  fn run_module_dce<'ast>(
-@@ -543,13 +794,132 @@ fn invalid_annotation_warnings(
+@@ -543,13 +799,132 @@ fn invalid_annotation_warnings(
      .collect()
  }
  
@@ -820,7 +831,7 @@ index d19e3a33c3..08ec88cb7d 100644
  
    #[test]
    fn invalid_annotations_have_warning_severity_and_matching_guidance() {
-@@ -571,4 +941,455 @@ mod tests {
+@@ -571,4 +946,455 @@ mod tests {
        )));
      }
    }
