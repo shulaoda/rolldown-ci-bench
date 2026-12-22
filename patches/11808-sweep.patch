@@ -1,0 +1,572 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 29cd62b388..f4b768178d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -412,6 +412,12 @@ version = "1.0.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a394189d59f9befacce833f337f7b1eca5e9a91221bcdd4d28e0114d96e597b3"
+ 
++[[package]]
++name = "cty"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
++
+ [[package]]
+ name = "dashmap"
+ version = "6.2.1"
+@@ -1147,6 +1153,7 @@ checksum = "df1d5dba57e4c76026b5cb8aab885aeaf4f703986c62bb5db6c2c025944e5ed1"
+ dependencies = [
+  "cc",
+  "cmake",
++ "cty",
+  "libc",
+ ]
+ 
+@@ -2527,6 +2534,7 @@ dependencies = [
+  "rolldown_common",
+  "rolldown_dev",
+  "rolldown_devtools",
++ "rolldown_ecmascript",
+  "rolldown_error",
+  "rolldown_plugin",
+  "rolldown_plugin_bundle_analyzer",
+diff --git a/Cargo.toml b/Cargo.toml
+index 7caefd4784..644e67843f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -216,7 +216,7 @@ json-strip-comments = "3"
+ jsonschema = { version = "0.67.0", default-features = false }
+ libc = "0.2.191"
+ memchr = "2.8.2"
+-mimalloc-safe = "0.2.0"
++mimalloc-safe = "0.2.1"
+ mime = "0.3.17"
+ nodejs-built-in-modules = "1.0.0"
+ nom = "8.0.0"
+diff --git a/crates/rolldown/src/lib.rs b/crates/rolldown/src/lib.rs
+index 6d25189cb0..44aeb3aba4 100644
+--- a/crates/rolldown/src/lib.rs
++++ b/crates/rolldown/src/lib.rs
+@@ -32,7 +32,7 @@ pub use crate::{
+ };
+ 
+ pub use crate::utils::build_activity::{
+-  has_active_build, notify_memory_released, set_memory_released_hook,
++  has_active_build, notify_memory_released, set_asts_dropped_hook, set_memory_released_hook,
+ };
+ pub use crate::utils::defer_drop::{
+   spawn_drop as spawn_deferred_drop, spawn_job as spawn_deferred_job,
+diff --git a/crates/rolldown/src/stages/generate_stage/mod.rs b/crates/rolldown/src/stages/generate_stage/mod.rs
+index 34e9d1bd5a..b39358484a 100644
+--- a/crates/rolldown/src/stages/generate_stage/mod.rs
++++ b/crates/rolldown/src/stages/generate_stage/mod.rs
+@@ -356,6 +356,8 @@ impl<'a> GenerateStage<'a> {
+     let resolved_file_urls = self.resolve_file_urls(&chunk_graph).await?;
+     let placements = self.plan_declarations(&mut chunk_graph, &order_state);
+     self.group_deferred_modules(&mut chunk_graph, &final_esm_init_metadata);
++    let ast_bytes =
++      ast_table.iter().flatten().map(rolldown_ecmascript::EcmaAst::arena_used_bytes).sum();
+     let printed_modules = self.finalize_modules(
+       &mut chunk_graph,
+       ast_table,
+@@ -364,6 +366,8 @@ impl<'a> GenerateStage<'a> {
+       &order_state,
+       &final_esm_init_metadata,
+     )?;
++    // `finalize_modules` took `ast_table`, so the build's module ASTs are dropped by now.
++    crate::utils::build_activity::notify_asts_dropped(ast_bytes);
+     if node_require_ref.is_some() {
+       for chunk in chunk_graph.chunk_table.iter_mut() {
+         if let Some((module, _)) = chunk.node_require_import() {
+diff --git a/crates/rolldown/src/utils/build_activity.rs b/crates/rolldown/src/utils/build_activity.rs
+index 67010f55f4..6fe8a117fe 100644
+--- a/crates/rolldown/src/utils/build_activity.rs
++++ b/crates/rolldown/src/utils/build_activity.rs
+@@ -6,6 +6,7 @@ use std::sync::{
+ // See internal-docs/memory-reclaim/implementation.md.
+ static ACTIVE_BUILDS: AtomicUsize = AtomicUsize::new(0);
+ static MEMORY_RELEASED_HOOK: OnceLock<fn()> = OnceLock::new();
++static ASTS_DROPPED_HOOK: OnceLock<fn(usize)> = OnceLock::new();
+ 
+ pub fn set_memory_released_hook(hook: fn()) {
+   let _ = MEMORY_RELEASED_HOOK.set(hook);
+@@ -17,6 +18,16 @@ pub fn notify_memory_released() {
+   }
+ }
+ 
++pub fn set_asts_dropped_hook(hook: fn(usize)) {
++  let _ = ASTS_DROPPED_HOOK.set(hook);
++}
++
++pub fn notify_asts_dropped(bytes: usize) {
++  if let Some(hook) = ASTS_DROPPED_HOOK.get() {
++    hook(bytes);
++  }
++}
++
+ pub fn has_active_build() -> bool {
+   ACTIVE_BUILDS.load(Ordering::Acquire) > 0
+ }
+diff --git a/crates/rolldown_binding/Cargo.toml b/crates/rolldown_binding/Cargo.toml
+index 046795b473..aecc2dde6a 100644
+--- a/crates/rolldown_binding/Cargo.toml
++++ b/crates/rolldown_binding/Cargo.toml
+@@ -38,6 +38,7 @@ rolldown = { workspace = true, features = ["experimental"] }
+ rolldown_common = { workspace = true }
+ rolldown_dev = { workspace = true }
+ rolldown_devtools = { workspace = true }
++rolldown_ecmascript = { workspace = true }
+ rolldown_error = { workspace = true, features = ["napi"] }
+ rolldown-notify-napi = { workspace = true }
+ rolldown_plugin = { workspace = true }
+@@ -75,11 +76,16 @@ tracing = { workspace = true }
+ url = { workspace = true }
+ 
+ [target.'cfg(all(not(target_os = "linux"), not(target_os = "freebsd"), not(target_family = "wasm")))'.dependencies]
+-mimalloc-safe = { workspace = true, optional = true, features = ["skip_collect_on_exit", "v3"] }
++mimalloc-safe = { workspace = true, optional = true, features = [
++  "extended",
++  "skip_collect_on_exit",
++  "v3",
++] }
+ rolldown_tracking_allocator = { workspace = true, optional = true }
+ 
+ [target.'cfg(all(any(target_os = "linux", target_os = "freebsd"), not(target_arch = "aarch64"), not(target_env = "ohos")))'.dependencies]
+ mimalloc-safe = { workspace = true, optional = true, features = [
++  "extended",
+   "skip_collect_on_exit",
+   "local_dynamic_tls",
+   "v3",
+@@ -88,6 +94,7 @@ rolldown_tracking_allocator = { workspace = true, optional = true }
+ 
+ [target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android", target_os = "freebsd"), not(target_env = "ohos")))'.dependencies]
+ mimalloc-safe = { workspace = true, optional = true, features = [
++  "extended",
+   "skip_collect_on_exit",
+   "no_opt_arch",
+   "local_dynamic_tls",
+diff --git a/crates/rolldown_binding/src/ast_heap.rs b/crates/rolldown_binding/src/ast_heap.rs
+new file mode 100644
+index 0000000000..cf42622060
+--- /dev/null
++++ b/crates/rolldown_binding/src/ast_heap.rs
+@@ -0,0 +1,125 @@
++//! A separate mimalloc heap for the arenas of module ASTs.
++//!
++//! Module ASTs are large, and many of them stay live together from the parse
++//! into code generation. Incremental builds also keep a copy of each AST
++//! between builds. The arena chunks of the ASTs are put in their own mimalloc
++//! heap, so that they do not share mimalloc pages with the many short-lived
++//! allocations of the rest of the build. This lowers fragmentation and peak
++//! RSS.
++//!
++//! This needs mimalloc v3: a v3 heap can allocate and free from any thread.
++//! (A v2 heap belongs to the thread that created it.)
++//!
++//! A thread which allocates from the heap gets its own thread-local part of
++//! the heap (a "theap"). `memory_reclaim` gives up the pages of these theaps
++//! when rolldown is idle, as it does for the default theaps.
++
++use std::{
++  alloc::{GlobalAlloc, Layout},
++  cell::Cell,
++  ffi::c_void,
++  sync::OnceLock,
++};
++
++use mimalloc_safe::ffi::{
++  mi_free, mi_heap_collect, mi_heap_get_theap, mi_heap_malloc_aligned, mi_heap_new, mi_heap_t,
++  mi_theap_quiescent_abandon,
++};
++
++/// A mimalloc heap which is never deleted.
++struct AstHeap(*mut mi_heap_t);
++
++thread_local! {
++  /// Whether the calling thread has a theap of the AST heap. mimalloc creates
++  /// the theap on the thread's first allocation from the heap. A free does not
++  /// create one.
++  static HAS_THEAP: Cell<bool> = const { Cell::new(false) };
++}
++
++// SAFETY: A mimalloc v3 heap can be used to allocate from any thread, and the
++// memory can be freed from any thread ("Heaps: first-class. Can allocate from
++// any thread (and be free'd from any thread)" in `mimalloc.h`). The heap is
++// never deleted, so the pointer stays valid for the life of the process.
++unsafe impl Send for AstHeap {}
++// SAFETY: See `Send` above. `AstHeap` has no other state.
++unsafe impl Sync for AstHeap {}
++
++// SAFETY: `alloc` returns null or a block of at least `layout.size()` bytes
++// aligned to `layout.align()`, from `mi_heap_malloc_aligned`. `dealloc` frees
++// the block with `mi_free`, which accepts a block from any mimalloc heap.
++unsafe impl GlobalAlloc for AstHeap {
++  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++    // SAFETY: `self.0` is a live heap that was returned by `mi_heap_new`.
++    let ptr = unsafe { mi_heap_malloc_aligned(self.0, layout.size(), layout.align()) }.cast::<u8>();
++    if !ptr.is_null() {
++      HAS_THEAP.set(true);
++      #[cfg(feature = "tracking_allocator")]
++      rolldown_tracking_allocator::record_alloc(layout.size());
++    }
++    ptr
++  }
++
++  #[cfg_attr(not(feature = "tracking_allocator"), expect(unused_variables))]
++  unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++    // SAFETY: The caller guarantees that `ptr` was returned by `alloc` above,
++    // so it was allocated by mimalloc.
++    unsafe { mi_free(ptr.cast::<c_void>()) };
++    #[cfg(feature = "tracking_allocator")]
++    rolldown_tracking_allocator::record_dealloc(layout.size());
++  }
++}
++
++static AST_HEAP: OnceLock<AstHeap> = OnceLock::new();
++
++/// Get the AST heap if the calling thread has a theap of it.
++///
++/// `mi_heap_get_theap` and `mi_heap_collect` create a theap on a thread that
++/// has none, and most threads that `memory_reclaim` reaches never allocate
++/// from the AST heap.
++fn heap_of_current_thread() -> Option<*mut mi_heap_t> {
++  if !HAS_THEAP.get() {
++    return None;
++  }
++  AST_HEAP.get().map(|ast_heap| ast_heap.0)
++}
++
++/// Give up the pages of the calling thread's theap of the AST heap, so that
++/// `mi_arenas_purge` can return the free ones to the OS.
++///
++/// Call this outside any other mimalloc call.
++pub fn abandon_current_thread_pages() {
++  let Some(heap) = heap_of_current_thread() else {
++    return;
++  };
++  // SAFETY: `heap` is the AST heap, which is never deleted. The calling thread
++  // has a theap of it, so `mi_heap_get_theap` returns that theap, and
++  // `mi_theap_quiescent_abandon` runs on its owner thread.
++  unsafe { mi_theap_quiescent_abandon(mi_heap_get_theap(heap)) };
++}
++
++/// Collect the calling thread's theap of the AST heap, as `mi_collect` does
++/// for the default theap.
++pub fn collect_current_thread() {
++  let Some(heap) = heap_of_current_thread() else {
++    return;
++  };
++  // SAFETY: `heap` is the AST heap, which is never deleted.
++  unsafe { mi_heap_collect(heap, false) };
++}
++
++/// Create the AST heap, and register it as the chunk allocator for the arenas
++/// of module ASTs.
++///
++/// If mimalloc cannot create the heap, the arenas use the global allocator.
++pub fn init() {
++  if AST_HEAP.get().is_some() {
++    return;
++  }
++  // SAFETY: `mi_heap_new` has no preconditions.
++  let heap = unsafe { mi_heap_new() };
++  if heap.is_null() {
++    return;
++  }
++  let ast_heap = AST_HEAP.get_or_init(|| AstHeap(heap));
++  rolldown_ecmascript::set_ast_chunk_allocator(ast_heap);
++}
+diff --git a/crates/rolldown_binding/src/lib.rs b/crates/rolldown_binding/src/lib.rs
+index e362f0cb40..0d2d4c86b7 100644
+--- a/crates/rolldown_binding/src/lib.rs
++++ b/crates/rolldown_binding/src/lib.rs
+@@ -29,6 +29,10 @@ static ALLOC: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
+ static ALLOC: rolldown_tracking_allocator::TrackingAllocator =
+   rolldown_tracking_allocator::TrackingAllocator;
+ 
++// The mimalloc heap for module ASTs is used in the same builds where mimalloc
++// is the global allocator (with or without `tracking_allocator`).
++#[cfg(use_mimalloc)]
++mod ast_heap;
+ pub mod binding_bundler;
+ pub mod binding_dev_engine;
+ pub mod binding_dev_options;
+@@ -90,6 +94,9 @@ pub fn start_async_runtime() {
+ 
+ #[napi_derive::module_init]
+ fn init() {
++  #[cfg(use_mimalloc)]
++  ast_heap::init();
++
+   #[cfg(not(target_family = "wasm"))]
+   {
+     use napi::{bindgen_prelude::create_custom_tokio_runtime, tokio};
+diff --git a/crates/rolldown_binding/src/memory_reclaim.rs b/crates/rolldown_binding/src/memory_reclaim.rs
+index 5ccccd41a1..db457a253b 100644
+--- a/crates/rolldown_binding/src/memory_reclaim.rs
++++ b/crates/rolldown_binding/src/memory_reclaim.rs
+@@ -23,6 +23,9 @@ mod imp {
+   const THREAD_DEADLINE: Duration = Duration::from_millis(100);
+   /// A round that misses a thread runs again after 1, 2, 4 and 8 s.
+   const RETRIES: u32 = 4;
++  /// A build with smaller module ASTs does not purge after it drops them: the rest of the build and
++  /// the next build would fault the purged pages in again.
++  const AST_PURGE_MIN_BYTES: usize = 128 << 20;
+ 
+   unsafe extern "C" {
+     fn mi_theap_get_default() -> *mut c_void;
+@@ -119,6 +122,21 @@ mod imp {
+     let _ =
+       RECLAIMER.set(Reclaimer { lock: Mutex::new(()), notified: Condvar::new(), delay, tokio });
+     rolldown::set_memory_released_hook(notify);
++    rolldown::set_asts_dropped_hook(purge_after_asts_dropped);
++  }
++
++  /// After a build drops its module ASTs, it often waits on JS plugins, and no thread runs the
++  /// mimalloc collect that returns freed pages to the OS. So the freed AST pages would stay resident
++  /// until the build ends. After a large build, the purge takes a few hundred ms.
++  fn purge_after_asts_dropped(bytes: usize) {
++    static MIN: LazyLock<usize> = LazyLock::new(|| {
++      std::env::var("RD_PURGE_MIN_KIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(AST_PURGE_MIN_BYTES, |kib| kib << 10)
++    });
++    if std::env::var_os("RD_STATS").is_some() { eprintln!("RDSTAT ast {} KiB purge {}", bytes >> 10, bytes >= *MIN); }
++    if bytes >= *MIN {
++      let _ =
++        std::thread::Builder::new().name("rolldown-purge".to_string()).spawn(purge_in_background);
++    }
+   }
+ 
+   #[cfg(any(windows, target_os = "linux"))]
+@@ -212,7 +230,7 @@ mod imp {
+       release_thread_pages,
+       Instant::now() + THREAD_DEADLINE,
+     );
+-    purge_arenas();
++    purge_in_background();
+     // mimalloc skips a purge while another thread purges. Each JS thread purges its own pages, so it
+     // is called only after this purge ends.
+     JS_THREADS
+@@ -222,6 +240,14 @@ mod imp {
+     workers_reached && readers_reached
+   }
+ 
++  // mimalloc skips overlapping purges. Serialize the background calls so that an AST purge
++  // cannot suppress the idle round. JS callbacks call purge_arenas directly to avoid waiting.
++  fn purge_in_background() {
++    static PURGE_LOCK: Mutex<()> = Mutex::new(());
++    let _guard = PURGE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
++    purge_arenas();
++  }
++
+   fn purge_arenas() {
+     // SAFETY: mimalloc allows this from any thread.
+     unsafe { mi_arenas_purge() };
+@@ -230,12 +256,14 @@ mod imp {
+   fn release_thread_pages() {
+     // SAFETY: called on the owner thread, outside any other mimalloc call.
+     unsafe { mi_theap_quiescent_abandon(mi_theap_get_default()) };
++    crate::ast_heap::abandon_current_thread_pages();
+   }
+ 
+   /// Runs on a Tokio thread right before it exits.
+   pub fn collect_exiting_thread() {
+     // SAFETY: called on the owner thread, outside any other mimalloc call.
+     unsafe { mi_collect(false) };
++    crate::ast_heap::collect_current_thread();
+   }
+ 
+   struct Round {
+diff --git a/crates/rolldown_common/src/ecmascript/json_to_program.rs b/crates/rolldown_common/src/ecmascript/json_to_program.rs
+index dd799c57c2..4b735a25d1 100644
+--- a/crates/rolldown_common/src/ecmascript/json_to_program.rs
++++ b/crates/rolldown_common/src/ecmascript/json_to_program.rs
+@@ -5,7 +5,7 @@ use oxc::{
+   ast_visit::{VisitJsMut, walk_js_mut},
+   span::{SPAN, SourceType, Span},
+ };
+-use rolldown_ecmascript::{EcmaAst, EcmaCompiler};
++use rolldown_ecmascript::{EcmaAst, EcmaCompiler, ast_allocator};
+ use rustc_hash::FxHashMap;
+ use serde_json::Value;
+ 
+@@ -118,7 +118,7 @@ impl<'a> VisitJsMut<'a> for JsonNormalizer<'a> {
+ /// ```
+ pub fn json_value_to_ecma_ast(value: &Value) -> EcmaAst {
+   let source = ArcStr::from("");
+-  let allocator = Allocator::default();
++  let allocator = ast_allocator(0);
+ 
+   // SAFETY: Every JSON node is constructed with the supplied allocator.
+   unsafe {
+diff --git a/crates/rolldown_ecmascript/src/ast_arena.rs b/crates/rolldown_ecmascript/src/ast_arena.rs
+new file mode 100644
+index 0000000000..67f46a6d8d
+--- /dev/null
++++ b/crates/rolldown_ecmascript/src/ast_arena.rs
+@@ -0,0 +1,32 @@
++//! The allocator for the arenas of module ASTs.
++//!
++//! An embedder (for example `rolldown_binding`) can register a chunk allocator with
++//! [`set_ast_chunk_allocator`]. After that, the arenas of module ASTs get their memory from it,
++//! instead of from the global allocator. This lets the embedder keep the AST memory in a separate heap.
++//!
++//! If no chunk allocator is registered (wasm, tests, and other embedders), the arenas use the global
++//! allocator, as before.
++
++use std::{alloc::GlobalAlloc, sync::OnceLock};
++
++use oxc::allocator::Allocator;
++
++static AST_CHUNK_ALLOC: OnceLock<&'static (dyn GlobalAlloc + Sync)> = OnceLock::new();
++
++/// Register the allocator that the arenas of module ASTs get their chunks from.
++///
++/// Only the first call has an effect. Call this before the first module is parsed.
++/// Arenas that were created before the call keep using the global allocator.
++pub fn set_ast_chunk_allocator(chunk_alloc: &'static (dyn GlobalAlloc + Sync)) {
++  let _ = AST_CHUNK_ALLOC.set(chunk_alloc);
++}
++
++/// Create an arena for a module AST.
++///
++/// If `capacity` is 0, no memory is allocated until the first allocation into the arena.
++pub fn ast_allocator(capacity: usize) -> Allocator {
++  match AST_CHUNK_ALLOC.get() {
++    Some(&chunk_alloc) => Allocator::with_capacity_in_parent(capacity, chunk_alloc),
++    None => Allocator::with_capacity(capacity),
++  }
++}
+diff --git a/crates/rolldown_ecmascript/src/ecma_ast/mod.rs b/crates/rolldown_ecmascript/src/ecma_ast/mod.rs
+index acc94e3e47..bceffd830f 100644
+--- a/crates/rolldown_ecmascript/src/ecma_ast/mod.rs
++++ b/crates/rolldown_ecmascript/src/ecma_ast/mod.rs
+@@ -94,6 +94,11 @@ impl EcmaAst {
+     &mut self.program
+   }
+ 
++  /// The bytes the AST uses in its arena.
++  pub fn arena_used_bytes(&self) -> usize {
++    self.program.borrow_owner().allocator.used_bytes()
++  }
++
+   /// Clones each statement into the destination arena as the caller consumes it.
+   pub fn clone_body_in<'a>(
+     &self,
+@@ -111,7 +116,7 @@ impl EcmaAst {
+     let options = CloneInOptions::new(CloneInSemanticIds::With);
+     let size = program.clone_in_size(&options.share_source_uncloned(&source));
+     let program = ProgramCell::new(
+-      ProgramCellOwner { source, allocator: Allocator::with_capacity(size) },
++      ProgramCellOwner { source, allocator: crate::ast_arena::ast_allocator(size) },
+       |owner| {
+         let options = options.share_source_uncloned(&owner.source);
+         ProgramCellDependent { program: program.clone_in_with_options(&options, &owner.allocator) }
+diff --git a/crates/rolldown_ecmascript/src/ecma_compiler.rs b/crates/rolldown_ecmascript/src/ecma_compiler.rs
+index 712644c0eb..28178a73db 100644
+--- a/crates/rolldown_ecmascript/src/ecma_compiler.rs
++++ b/crates/rolldown_ecmascript/src/ecma_compiler.rs
+@@ -27,7 +27,7 @@ use crate::ecma_ast::{
+ // chunk for small inputs and leave room for Oxc's footer in a 16 KiB allocation.
+ // The arena grows normally if the AST needs more space.
+ fn allocator_for_source(source: &str) -> Allocator {
+-  Allocator::with_capacity(source.len().saturating_mul(8).clamp(128, 16 * 1024 - 128))
++  crate::ast_arena::ast_allocator(source.len().saturating_mul(8).clamp(128, 16 * 1024 - 128))
+ }
+ 
+ #[derive(Clone, Copy)]
+diff --git a/crates/rolldown_ecmascript/src/lib.rs b/crates/rolldown_ecmascript/src/lib.rs
+index d87cbd3027..eb1f705990 100644
+--- a/crates/rolldown_ecmascript/src/lib.rs
++++ b/crates/rolldown_ecmascript/src/lib.rs
+@@ -1,8 +1,10 @@
++mod ast_arena;
+ mod constants;
+ mod ecma_ast;
+ mod ecma_compiler;
+ 
+ pub use crate::{
++  ast_arena::{ast_allocator, set_ast_chunk_allocator},
+   constants::{
+     CJS_EXPORTS_REF, CJS_EXPORTS_REF_STR, CJS_MODULE_REF, CJS_MODULE_REF_STR, CJS_REQUIRE_REF,
+     CJS_REQUIRE_REF_STR, CJS_ROLLDOWN_EXPORTS_REF, CJS_ROLLDOWN_EXPORTS_REF_IDENT,
+diff --git a/crates/rolldown_tracking_allocator/src/lib.rs b/crates/rolldown_tracking_allocator/src/lib.rs
+index 0809f67b2a..c046e00489 100644
+--- a/crates/rolldown_tracking_allocator/src/lib.rs
++++ b/crates/rolldown_tracking_allocator/src/lib.rs
+@@ -128,6 +128,34 @@ fn record(bytes_delta: isize, is_realloc: bool) {
+   }
+ }
+ 
++/// Record a successful allocation of `size` bytes.
++///
++/// [`TrackingAllocator`] calls this for its own allocations. Other allocators
++/// that also allocate from mimalloc (for example a separate mimalloc heap) call
++/// this too, so that [`stats`] includes their memory.
++pub fn record_alloc(size: usize) {
++  record(isize::try_from(size).unwrap_or(isize::MAX), false);
++}
++
++/// Record a deallocation of `size` bytes. See [`record_alloc`].
++pub fn record_dealloc(size: usize) {
++  // A free is not a new operation for the counts, but it must move the byte
++  // balance and can trigger a flush.
++  let size = isize::try_from(size).unwrap_or(isize::MAX);
++  if !arm_exit_flush() {
++    LIVE_BYTES.fetch_sub(size, Relaxed);
++    return;
++  }
++  let pending = PENDING_BYTES.with(|c| {
++    let pending = c.get() - size;
++    c.set(pending);
++    pending
++  });
++  if pending.abs() >= FLUSH_BYTES {
++    flush();
++  }
++}
++
+ fn flush() {
+   let bytes = PENDING_BYTES.with(|c| c.replace(0));
+   let allocs = PENDING_ALLOCS.with(|c| c.replace(0));
+@@ -151,7 +179,7 @@ unsafe impl GlobalAlloc for TrackingAllocator {
+     // SAFETY: same contract, forwarded to `MiMalloc`.
+     let ptr = unsafe { MiMalloc.alloc(layout) };
+     if !ptr.is_null() {
+-      record(isize::try_from(layout.size()).unwrap_or(isize::MAX), false);
++      record_alloc(layout.size());
+     }
+     ptr
+   }
+@@ -160,7 +188,7 @@ unsafe impl GlobalAlloc for TrackingAllocator {
+     // SAFETY: same contract, forwarded to `MiMalloc`.
+     let ptr = unsafe { MiMalloc.alloc_zeroed(layout) };
+     if !ptr.is_null() {
+-      record(isize::try_from(layout.size()).unwrap_or(isize::MAX), false);
++      record_alloc(layout.size());
+     }
+     ptr
+   }
+@@ -179,21 +207,7 @@ unsafe impl GlobalAlloc for TrackingAllocator {
+   unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+     // SAFETY: same contract, forwarded to `MiMalloc`.
+     unsafe { MiMalloc.dealloc(ptr, layout) };
+-    // A free is not a new operation for the counts, but it must move the byte
+-    // balance and can trigger a flush.
+-    let size = isize::try_from(layout.size()).unwrap_or(isize::MAX);
+-    if !arm_exit_flush() {
+-      LIVE_BYTES.fetch_sub(size, Relaxed);
+-      return;
+-    }
+-    let pending = PENDING_BYTES.with(|c| {
+-      let pending = c.get() - size;
+-      c.set(pending);
+-      pending
+-    });
+-    if pending.abs() >= FLUSH_BYTES {
+-      flush();
+-    }
++    record_dealloc(layout.size());
+   }
+ }
+ 

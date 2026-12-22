@@ -33,6 +33,12 @@ for (const name of new Set(cases.map(projectOf).filter(Boolean))) {
   const p = PROJECTS[name];
   const target = path.resolve('work', 'projects', name);
   checkout(target, p.repo, p.commit);
+  if (p.edit) {
+    const [file, from, to] = p.edit;
+    const text = fs.readFileSync(path.join(target, file), 'utf8');
+    if (!text.includes(from)) throw new Error(`${name}/${file} has no ${JSON.stringify(from)}`);
+    fs.writeFileSync(path.join(target, file), text.replace(from, to));
+  }
   const pnpm = (readJson(path.join(target, 'package.json')).packageManager ?? '').match(/^pnpm@([^+]+)/)?.[1];
   if (p.install[0] === 'pnpm') run('npm', ['install', '-g', '--no-audit', '--no-fund', `pnpm@${pnpm ?? 'latest'}`]);
   for (const [cmd, ...args] of [p.install, ...p.after]) run(cmd, args, { cwd: target, env: { CI: 'true' } });
