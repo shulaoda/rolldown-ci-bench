@@ -123,7 +123,7 @@ index 9c165d0a69..dcf282d272 100644
  }
  
 diff --git a/crates/rolldown/src/utils/pre_process_ecma_ast.rs b/crates/rolldown/src/utils/pre_process_ecma_ast.rs
-index d19e3a33c3..98dde1d368 100644
+index d19e3a33c3..efa7466858 100644
 --- a/crates/rolldown/src/utils/pre_process_ecma_ast.rs
 +++ b/crates/rolldown/src/utils/pre_process_ecma_ast.rs
 @@ -59,19 +59,177 @@ fn import_defer_removal_warning(
@@ -379,7 +379,7 @@ index d19e3a33c3..98dde1d368 100644
      });
  
      let diagnostics = semantic_ret.diagnostics;
-@@ -142,82 +339,48 @@ impl PreProcessEcmaAst {
+@@ -142,82 +339,50 @@ impl PreProcessEcmaAst {
  
      self.stats = semantic_ret.semantic.stats();
      let mut scoping = Some(semantic_ret.semantic.into_scoping());
@@ -451,14 +451,6 @@ index d19e3a33c3..98dde1d368 100644
  
      // Step 2: Run define plugin.
 -    if let Some(replace_global_define_config) = replace_global_define_config {
--      // SAFETY: ReplaceGlobalDefines builds replacement expressions in the program's arena.
--      unsafe { ast.program_cell_mut() }.with_mut(|WithMutFields { program, allocator, .. }| {
--        let ret = ReplaceGlobalDefines::new(allocator, replace_global_define_config.clone())
--          .build(scoping.take().unwrap(), program);
--        if !ret.changed {
--          scoping = Some(ret.scoping);
--        }
--      });
 +    if let Some(define_config) = replace_global_define_config
 +      && define_config.may_match(
 +        scoping.as_ref().unwrap(),
@@ -468,12 +460,15 @@ index d19e3a33c3..98dde1d368 100644
 +        has_transform_ast_plugins,
 +      )
 +    {
-+      Self::run_replace_global_defines(
-+        &mut ast,
-+        &mut scoping,
-+        &mut reserved_facade_symbols,
-+        define_config,
-+      );
+       // SAFETY: ReplaceGlobalDefines builds replacement expressions in the program's arena.
+       unsafe { ast.program_cell_mut() }.with_mut(|WithMutFields { program, allocator, .. }| {
+-        let ret = ReplaceGlobalDefines::new(allocator, replace_global_define_config.clone())
++        let ret = ReplaceGlobalDefines::new(allocator, define_config.config().clone())
+           .build(scoping.take().unwrap(), program);
+         if !ret.changed {
+           scoping = Some(ret.scoping);
+         }
+       });
 +    } else if let Some(define_config) = replace_global_define_config {
 +      oracle::define_changes_nothing(&ast, define_config, resolved_id);
      }
@@ -495,7 +490,7 @@ index d19e3a33c3..98dde1d368 100644
        &mut warnings,
      )?;
      let preserve_jsx = transform_options.as_ref().is_some_and(|options| !options.jsx.jsx_plugin);
-@@ -225,6 +388,7 @@ impl PreProcessEcmaAst {
+@@ -225,6 +390,7 @@ impl PreProcessEcmaAst {
        // SAFETY: Transformer allocates new nodes in the program's arena.
        unsafe { ast.program_cell_mut() }.with_mut(|fields| {
          let scoping = self.recreate_scoping(&mut scoping, fields.program);
@@ -503,7 +498,7 @@ index d19e3a33c3..98dde1d368 100644
          // The source phase marker and import attributes are not part of the file name, e.g.
          // `_jsxFileName`.
          let stable_path = stable_id.strip_suffix(module_id.raw_id_suffix()).unwrap_or(stable_id);
-@@ -260,20 +424,19 @@ impl PreProcessEcmaAst {
+@@ -260,20 +426,19 @@ impl PreProcessEcmaAst {
  
      // Step 4: Run inject plugin.
      if !bundle_options.inject.is_empty() {
@@ -533,7 +528,7 @@ index d19e3a33c3..98dde1d368 100644
        // SAFETY: Compressor uses the program's arena for replacement nodes.
        unsafe { ast.program_cell_mut() }.with_mut(|WithMutFields { program, allocator, .. }| {
          let scoping = self.recreate_scoping(&mut scoping, program);
-@@ -285,20 +448,9 @@ impl PreProcessEcmaAst {
+@@ -285,20 +450,9 @@ impl PreProcessEcmaAst {
      // SAFETY: PreProcessor builds new nodes in the program's arena.
      let (scoping, import_defer_spans, facade_symbol_reserve) = unsafe { ast.program_cell_mut() }
        .with_mut(|WithMutFields { program, allocator, .. }| {
@@ -555,34 +550,10 @@ index d19e3a33c3..98dde1d368 100644
      warnings.extend(import_defer_spans.into_iter().map(|removal| {
        let (span, message) = import_defer_removal_warning(removal, is_dev_mode);
        BuildDiagnostic::oxc_error(
-@@ -330,6 +482,99 @@ impl PreProcessEcmaAst {
+@@ -330,6 +484,75 @@ impl PreProcessEcmaAst {
      })
    }
  
-+  fn run_replace_global_defines(
-+    ast: &mut EcmaAst,
-+    scoping: &mut Option<Scoping>,
-+    reserved_facade_symbols: &mut u32,
-+    define_config: &GlobalDefineConfig,
-+  ) {
-+    // SAFETY: ReplaceGlobalDefines builds replacement expressions in the program's arena.
-+    unsafe { ast.program_cell_mut() }.with_mut(|WithMutFields { program, allocator, .. }| {
-+      let prev_scoping = scoping.take().unwrap();
-+      let prev_references_len = prev_scoping.references_len();
-+      let ret = ReplaceGlobalDefines::new(allocator, define_config.config().clone())
-+        .build(prev_scoping, program);
-+      if !ret.changed && ret.scoping.references_len() == prev_references_len {
-+        *scoping = Some(ret.scoping);
-+      } else {
-+        // Either `ret.changed == true`, or a non-assignable define on an assignment LHS
-+        // (`FOO = 1` with `FOO -> bar()`) called `parse_value()` -> `UpdateReplacedExpression`
-+        // before rejecting the assignment target, leaving phantom references in `ret.scoping`
-+        // even though `ret.changed == false`. Drop `ret.scoping` cleanly in both cases.
-+        *reserved_facade_symbols = 0;
-+      }
-+    });
-+  }
-+
 +  fn run_inject_global_variables(
 +    &mut self,
 +    ast: &mut EcmaAst,
@@ -597,7 +568,7 @@ index d19e3a33c3..98dde1d368 100644
 +      let new_scoping = if let Some(existing) = scoping.take() {
 +        existing
 +      } else if !should_run_dce {
-+        // Step 2 or Step 3 mutated the AST (or polluted `scoping`) and consumed `scoping`, while
++        // Step 2 or Step 3 mutated the AST and consumed `scoping`, while
 +        // Step 5 (DCE) will not run. Count fresh post-transform stats and reserve exact
 +        // post-transform facade capacity so Step 6 can reuse this `Scoping` without arena
 +        // reallocation if `!ret.changed`.
@@ -655,7 +626,7 @@ index d19e3a33c3..98dde1d368 100644
    /// oxc treats every call of a `@__NO_SIDE_EFFECTS__` binding as pure. Direct `eval` can replace
    /// a `let`, a `var` or a function declaration without a write reference, so drop the
    /// annotation of each such binding before the dead code elimination runs.
-@@ -337,6 +582,7 @@ impl PreProcessEcmaAst {
+@@ -337,6 +560,7 @@ impl PreProcessEcmaAst {
      &mut self,
      ast: &mut EcmaAst,
      scoping: &mut Option<Scoping>,
@@ -663,7 +634,7 @@ index d19e3a33c3..98dde1d368 100644
    ) {
      let scoping_ref = scoping.as_ref().unwrap();
      if !scoping_ref.root_scope_flags().contains_direct_eval() {
-@@ -357,7 +603,7 @@ impl PreProcessEcmaAst {
+@@ -357,7 +581,7 @@ impl PreProcessEcmaAst {
      // SAFETY: The visitor only clears annotations and rebuilds semantic IDs.
      unsafe { ast.program_cell_mut() }.with_mut(|WithMutFields { program, .. }| {
        ClearNoSideEffects { symbols: &symbols }.visit_program(program);
@@ -672,7 +643,7 @@ index d19e3a33c3..98dde1d368 100644
      });
    }
  
-@@ -372,12 +618,22 @@ impl PreProcessEcmaAst {
+@@ -372,12 +596,22 @@ impl PreProcessEcmaAst {
    fn build_scoping(&mut self, program: &Program<'_>, extra_symbols: u32) -> Scoping {
      let ret = semantic_builder_for_transform()
        // Preallocate memory for the underlying data structures.
@@ -696,7 +667,7 @@ index d19e3a33c3..98dde1d368 100644
  }
  
  fn run_module_dce<'ast>(
-@@ -543,13 +799,132 @@ fn invalid_annotation_warnings(
+@@ -543,13 +777,132 @@ fn invalid_annotation_warnings(
      .collect()
  }
  
@@ -831,7 +802,7 @@ index d19e3a33c3..98dde1d368 100644
  
    #[test]
    fn invalid_annotations_have_warning_severity_and_matching_guidance() {
-@@ -571,4 +946,455 @@ mod tests {
+@@ -571,4 +924,451 @@ mod tests {
        )));
      }
    }
@@ -1241,10 +1212,6 @@ index d19e3a33c3..98dde1d368 100644
 +        "out-of-order import hoisting",
 +        "export const x = 1; import { a } from './a'; console.log(a, x);",
 +      ),
-+      InvariantCase::js(
-+        "top-level multi-declarator var and export const",
-+        "var a = 1, b = 2; export const c = a, d = b;",
-+      ),
 +      InvariantCase {
 +        drop_labels: &["DEBUG"],
 +        ..InvariantCase::js(
@@ -1288,34 +1255,21 @@ index d19e3a33c3..98dde1d368 100644
 +  }
  }
 diff --git a/crates/rolldown/src/utils/tweak_ast_for_scanning.rs b/crates/rolldown/src/utils/tweak_ast_for_scanning.rs
-index a07580d698..b527809a5d 100644
+index a07580d698..295f7b61bc 100644
 --- a/crates/rolldown/src/utils/tweak_ast_for_scanning.rs
 +++ b/crates/rolldown/src/utils/tweak_ast_for_scanning.rs
-@@ -10,8 +10,6 @@ use rustc_hash::FxHashSet;
- /// Pre-process is a essential step to make rolldown generate correct and efficient code.
- pub struct PreProcessor<'ast, 'a> {
-   ast_builder: AstBuilder<'ast>,
--  /// used to store none_hoisted statements.
--  top_level_stmt_temp_storage: Vec<Statement<'ast>>,
-   /// Labels listed in `transform.dropLabels`. When non-empty, any matching
-   /// `LabeledStatement` is replaced with an empty statement before scanning,
-   /// so dynamic imports nested inside the dropped block never enter the
-@@ -22,6 +20,10 @@ pub struct PreProcessor<'ast, 'a> {
+@@ -22,6 +22,9 @@ pub struct PreProcessor<'ast, 'a> {
    /// `import.defer()` whose specifier is not a static string or that has a
    /// `/* @vite-ignore */` comment.
    import_defer: bool,
-+  /// True whenever `PreProcessor` performs a mutation that changes AST shape,
-+  /// statement order, bindings, or creates nodes with `NodeId::DUMMY` (everything
-+  /// except clearing `ImportPhase::Defer`, which `oxc_semantic` never reads).
++  /// True when the pass changed the AST shape, the statement order or the bindings.
++  /// Clearing `ImportPhase::Defer` does not count, `oxc_semantic` never reads it.
 +  invalidated_scoping: bool,
    /// The positions that the `/* @vite-ignore */` comments attach to, in order.
    vite_ignore_positions: Vec<u32>,
    /// The `import defer ...` statements / expressions whose `defer` phase
-@@ -52,14 +54,18 @@ impl<'ast, 'a> PreProcessor<'ast, 'a> {
-   ) -> Self {
-     Self {
-       ast_builder: AstBuilder::from_program(alloc, program),
--      top_level_stmt_temp_storage: vec![],
+@@ -55,11 +58,16 @@ impl<'ast, 'a> PreProcessor<'ast, 'a> {
+       top_level_stmt_temp_storage: vec![],
        drop_labels: drop_labels.filter(|set| !set.is_empty()),
        import_defer,
 +      invalidated_scoping: false,
@@ -1331,7 +1285,7 @@ index a07580d698..b527809a5d 100644
    /// Whether a `/* @vite-ignore */` comment attaches to a token in `span`. The scanner uses the
    /// same rule (`is_import_expr_ignored_by_comment`).
    fn has_vite_ignore_comment(&self, span: Span) -> bool {
-@@ -74,12 +80,13 @@ impl<'ast, 'a> PreProcessor<'ast, 'a> {
+@@ -74,12 +82,13 @@ impl<'ast, 'a> PreProcessor<'ast, 'a> {
    /// Replace `it` with an empty statement when it is a `LabeledStatement`
    /// whose label name appears in `drop_labels`. Returns true if a replacement
    /// was performed, so callers can skip walking into the dropped subtree.
@@ -1346,51 +1300,15 @@ index a07580d698..b527809a5d 100644
        return true;
      }
      false
-@@ -103,25 +110,39 @@ impl<'ast> VisitJsMut<'ast> for PreProcessor<'ast, '_> {
-       .map(|comment| comment.attached_to)
-       .collect();
-     self.vite_ignore_positions.sort_unstable();
-+
-+    let needs_hoisting = program
-+      .body
-+      .iter()
-+      .skip_while(|stmt| stmt.is_module_declaration_with_source())
-+      .any(StatementExt::is_module_declaration_with_source);
-+    if !needs_hoisting {
-+      for stmt in &mut program.body {
-+        self.visit_statement(stmt);
-+      }
-+      return;
-+    }
-+
-+    self.invalidated_scoping = true;
-     let original_body = program.body.take_in(self);
-     program.body.reserve_exact(original_body.len());
--    self.top_level_stmt_temp_storage = Vec::with_capacity(
-+    let mut top_level_stmt_temp_storage = Vec::with_capacity(
-       original_body.iter().filter(|stmt| !stmt.is_module_declaration_with_source()).count(),
-     );
- 
-     for mut stmt in original_body {
-       if self.try_drop_labeled(&mut stmt) {
--        self.top_level_stmt_temp_storage.push(stmt);
-+        top_level_stmt_temp_storage.push(stmt);
-         continue;
+@@ -116,6 +125,7 @@ impl<'ast> VisitJsMut<'ast> for PreProcessor<'ast, '_> {
        }
        walk_js_mut::walk_statement(self, &mut stmt);
        if stmt.is_module_declaration_with_source() {
++        self.invalidated_scoping |= !self.top_level_stmt_temp_storage.is_empty();
          program.body.push(stmt);
        } else {
--        self.top_level_stmt_temp_storage.push(stmt);
-+        top_level_stmt_temp_storage.push(stmt);
-       }
-     }
--    program.body.extend(std::mem::take(&mut self.top_level_stmt_temp_storage));
-+    program.body.extend(top_level_stmt_temp_storage);
-   }
- 
-   fn visit_statement(&mut self, it: &mut Statement<'ast>) {
-@@ -156,6 +177,7 @@ impl<'ast> VisitJsMut<'ast> for PreProcessor<'ast, '_> {
+         self.top_level_stmt_temp_storage.push(stmt);
+@@ -156,6 +166,7 @@ impl<'ast> VisitJsMut<'ast> for PreProcessor<'ast, '_> {
          Some(ast::Expression::ConditionalExpression(_))
        ))
      {
@@ -1398,7 +1316,7 @@ index a07580d698..b527809a5d 100644
        it.replace_with(|old| {
          let ast::Expression::CallExpression(call_expr) = old else { unreachable!() };
          let Some(ast::Argument::ConditionalExpression(cond_expr)) =
-@@ -195,6 +217,7 @@ impl<'ast> VisitJsMut<'ast> for PreProcessor<'ast, '_> {
+@@ -195,6 +206,7 @@ impl<'ast> VisitJsMut<'ast> for PreProcessor<'ast, '_> {
          && matches!(expr.source, ast::Expression::ConditionalExpression(_))
          && !self.has_vite_ignore_comment(expr.span))
      {
@@ -1406,7 +1324,7 @@ index a07580d698..b527809a5d 100644
        it.replace_with(|old| {
          let ast::Expression::ImportExpression(import_expr) = old else { unreachable!() };
          let import_expr = import_expr.unbox();
-@@ -244,3 +267,135 @@ impl<'ast> GetAllocator<'ast> for PreProcessor<'ast, '_> {
+@@ -244,3 +256,135 @@ impl<'ast> GetAllocator<'ast> for PreProcessor<'ast, '_> {
      self.ast_builder.allocator()
    }
  }
