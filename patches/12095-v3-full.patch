@@ -123,7 +123,7 @@ index 9c165d0a69..dcf282d272 100644
  }
  
 diff --git a/crates/rolldown/src/utils/pre_process_ecma_ast.rs b/crates/rolldown/src/utils/pre_process_ecma_ast.rs
-index d19e3a33c3..d6240da36d 100644
+index d19e3a33c3..afafa3a1c8 100644
 --- a/crates/rolldown/src/utils/pre_process_ecma_ast.rs
 +++ b/crates/rolldown/src/utils/pre_process_ecma_ast.rs
 @@ -59,6 +59,178 @@ fn import_defer_removal_warning(
@@ -438,7 +438,7 @@ index d19e3a33c3..d6240da36d 100644
        });
  
      let is_dev_mode = bundle_options.is_dev_mode_enabled();
-@@ -380,6 +530,41 @@ impl PreProcessEcmaAst {
+@@ -380,6 +530,43 @@ impl PreProcessEcmaAst {
    }
  }
  
@@ -446,6 +446,8 @@ index d19e3a33c3..d6240da36d 100644
 +/// program, because the build writes to the AST.
 +#[cfg(debug_assertions)]
 +fn assert_scoping_is_current(scoping: &Scoping, program: &Program<'_>) {
++  use oxc::allocator::CloneIn;
++
 +  fn summary(scoping: &Scoping) -> impl PartialEq + std::fmt::Debug {
 +    let symbols = scoping
 +      .symbol_ids()
@@ -480,7 +482,7 @@ index d19e3a33c3..d6240da36d 100644
  fn run_module_dce<'ast>(
    allocator: &'ast Allocator,
    program: &mut Program<'ast>,
-@@ -546,10 +731,10 @@ fn invalid_annotation_warnings(
+@@ -546,10 +733,10 @@ fn invalid_annotation_warnings(
  #[cfg(test)]
  mod tests {
    use oxc::span::SourceType;
@@ -493,7 +495,7 @@ index d19e3a33c3..d6240da36d 100644
  
    #[test]
    fn invalid_annotations_have_warning_severity_and_matching_guidance() {
-@@ -571,4 +756,33 @@ mod tests {
+@@ -571,4 +758,33 @@ mod tests {
        )));
      }
    }
